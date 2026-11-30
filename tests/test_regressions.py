@@ -1058,6 +1058,43 @@ def test_manual_search_region_excludes_other_icons_and_persists_tracking():
         assert search.region.left >= region.left and search.region.right <= region.right
 
 
+def test_cli_calibration_only_saves_a_gear_inside_the_configured_region(tmp_path):
+    original = update_config(
+        lambda cfg: replace(cfg, vision=replace(cfg.vision, search_left=0.5, search_top=0.4))
+    ).vision
+    template = template_for_size(load_icon_templates(), 42)
+    frame = np.full((150, 240, 3), (90, 60, 30), np.uint8)
+    frame[8:50, 20:62][template.mask > 0] = template.bgr[template.mask > 0]
+    screenshot = tmp_path / "水面.png"
+    assert write_image(screenshot, frame)
+    runner = CliRunner()
+    args = ["calibrate", str(screenshot), "--save"]
+
+    rejected = runner.invoke(app, args)
+    assert rejected.exit_code == 1, rejected.output
+    assert "校准未保存" in rejected.output and "建议图标阈值" not in rejected.output
+    assert load_config()[0].vision == original
+
+    frame[70:112, 150:192][template.mask > 0] = template.bgr[template.mask > 0]
+    assert write_image(screenshot, frame)
+    accepted = runner.invoke(app, args)
+    assert accepted.exit_code == 0, accepted.output
+    assert "at (171, 91) in 240x150" in accepted.output
+    assert load_config()[0].vision.icon_size_px == 42
+
+
+def test_calibration_preserves_small_gear_detail_in_a_narrow_region_of_a_wide_window():
+    templates = load_icon_templates()
+    template = template_for_size(templates, 29)
+    frame = np.full((300, 3840, 3), (90, 60, 30), np.uint8)
+    frame[120:149, 2500:2529][template.mask > 0] = template.bgr[template.mask > 0]
+    result = calibrate_icon_scale(
+        frame, templates, sizes=range(26, 33), search_region=Region(0.6, 0.2, 0.7, 0.8)
+    )
+    assert result.valid and result.icon_size_px == 29
+    assert abs(result.x - 2514) <= 1 and abs(result.y - 134) <= 1
+
+
 def test_no_gold_skips_template_matching_and_the_calibration_probes(monkeypatch):
     frame = np.full((240, 320, 3), (90, 60, 30), np.uint8)
     templates = load_icon_templates()

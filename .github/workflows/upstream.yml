@@ -27,7 +27,8 @@ jobs:
       - name: Generate the upstream review report
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 scripts/check_upstream.py --fail-on-changes
+        shell: bash
+        run: python3 scripts/check_upstream.py --fail-on-changes 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upload the comparison report
         if: always()
         uses: actions/upload-artifact@v7.0.2

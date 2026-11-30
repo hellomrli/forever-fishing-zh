@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from wowfish.vision.matcher import GOLD_MIN, NO_MATCH, IconMatch, IconMatcher, has_possible_gold
-from wowfish.vision.region import Region
+from wowfish.vision.region import FULL, Region
 from wowfish.vision.template import IconTemplate, template_for_size
 
 # Dense enough that every size is within ~15% of a probe: a gear's score falls >= 0.25 at 0.8x
@@ -57,6 +57,7 @@ def calibrate_icon_scale(
     *,
     sizes: Iterable[int] = range(MIN_SIZE, 128),
     match_width: int = 1920,
+    search_region: Region = FULL,
     probe_sizes: Sequence[int] = PROBE_SIZES,
     anchors: int = ANCHORS,
     cancel: Callable[[], bool] | None = None,
@@ -69,8 +70,10 @@ def calibrate_icon_scale(
     after a chance-level penalty of SIZE_PENALTY / size. Templates below the match-space floor
     (see matcher.MIN_TEMPLATE_PX) never match, and the winner must out-score its own off-scale
     probes by PROMINENCE_MIN to count as valid: a blob scores the same at every size, a gear
-    does not.
+    does not. Probes and sweeps stay inside `search_region`; coordinates are in the full frame.
     """
+    left, top, right, bottom = search_region.to_box(frame_bgr.shape[1], frame_bgr.shape[0])
+    frame_bgr = frame_bgr[top:bottom, left:right]
     h, w = frame_bgr.shape[:2]
     sizes = list(sizes)
     pad = max(sizes) + 48
@@ -114,4 +117,5 @@ def calibrate_icon_scale(
     off = [s for s in off if s > NO_MATCH]
     prominence = best.score - max(off) if off and best.score > NO_MATCH else 0.0
     native = template_for_size(templates, best_side).native_size
-    return Calibration(best_side, native, best.score, best.x, best.y, best.gold, prominence)
+    x, y = (best.x + left, best.y + top) if best.x >= 0 else (-1, -1)
+    return Calibration(best_side, native, best.score, x, y, best.gold, prominence)

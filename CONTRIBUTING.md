@@ -35,6 +35,8 @@ Windows 自检还会创建一个中文测试窗口，检查原生枚举、移动
 
 `rust-rewrite` 分支的 Rust 工作区位于 `crates/foreverfish`。需要 Rust 1.88+，桌面界面使用 eframe / egui；Windows 截图、输入与 WASAPI 音频接口在 `src/platform` 中实现。Linux 可验证通用算法、配置、任务管理、界面和离线命令。
 
+开发与发布使用 [`rust-toolchain.toml`](rust-toolchain.toml) 指定的稳定版。升级构建工具链时修改该文件；CI 另从 `Cargo.toml` 的 `workspace.package.rust-version` 读取最低版本，分别检查 Linux 和 Windows 源码，不随构建工具链升级而抬高门槛。
+
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings

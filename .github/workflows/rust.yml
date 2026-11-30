@@ -5,7 +5,7 @@ on:
     branches: [rust-rewrite]
     tags: ['rust-v*']
   pull_request:
-    paths: ['Cargo.*', '.cargo/**', 'crates/**', 'scripts/rust/**', 'docs/Rust*.md', 'docs/releases/rust-*.md', 'README.md', 'CONTRIBUTING.md', 'THIRD_PARTY_NOTICES.md', 'justfile', '.github/workflows/rust.yml']
+    paths: ['Cargo.*', 'rust-toolchain.toml', '.cargo/**', 'crates/**', 'scripts/rust/**', 'docs/Rust*.md', 'docs/releases/rust-*.md', 'README.md', 'CONTRIBUTING.md', 'THIRD_PARTY_NOTICES.md', 'justfile', '.github/workflows/rust.yml']
   workflow_dispatch:
 
 permissions:
@@ -17,13 +17,15 @@ concurrency:
 
 jobs:
   msrv:
-    name: Minimum Rust 1.88 / Linux and Windows source
+    name: Minimum Rust / Linux and Windows source
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: dtolnay/rust-toolchain@1.88.0
-        with:
-          targets: x86_64-pc-windows-msvc
+      - name: Install the minimum Rust declared in Cargo.toml
+        run: |
+          msrv=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["rust-version"])')
+          rustup toolchain install "$msrv" --profile minimal --target x86_64-pc-windows-msvc
+          echo "RUSTUP_TOOLCHAIN=$msrv" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
@@ -43,9 +45,8 @@ jobs:
       FOREVERFISH_HOME: ${{ github.workspace }}/checks/rust-home
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - name: Select build compiler from rust-toolchain.toml
+        run: rustc --version --verbose
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true

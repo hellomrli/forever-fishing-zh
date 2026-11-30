@@ -133,6 +133,11 @@ def main() -> int:
         f"上游 {report['head_commit'][:8]}："
         f"{'需要评审' if changed else '已评审到最新提交'}；报告：{args.report_dir}"
     )
+    if changed:
+        print(
+            f"\n这是上游评审提醒，不是构建或测试失败。上游比基线多 {report['ahead_by']} 个提交，"
+            f"少 {report['behind_by']} 个提交。[查看上游差异]({report['compare_url']})"
+        )
     return 1 if changed and args.fail_on_changes else 0
 
 

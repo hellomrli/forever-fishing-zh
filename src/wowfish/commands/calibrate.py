@@ -24,28 +24,36 @@ def calibrate(
 
     from wowfish.vision.calibrate import calibrate_icon_scale
     from wowfish.vision.imageio import read_image
+    from wowfish.vision.region import Region
     from wowfish.vision.template import load_icon_templates
 
     cfg = load_config_or_fail()
     frame = read_image(screenshot)
     if frame is None:
         fail(f"无法读取图片：{screenshot}")
-    cal = calibrate_icon_scale(frame, load_icon_templates(), match_width=cfg.vision.match_width)
+    vision = cfg.vision
+    region = Region(
+        vision.search_left, vision.search_top, vision.search_right, vision.search_bottom
+    )
+    cal = calibrate_icon_scale(
+        frame, load_icon_templates(), match_width=vision.match_width, search_region=region
+    )
     h, w = frame.shape[:2]
     typer.echo(
         f"icon_size_px={cal.icon_size_px} native={cal.native_size} score={cal.score:.3f} "
         f"at ({cal.x}, {cal.y}) in {w}x{h}"
     )
-    threshold = cal.suggested_threshold()
-    typer.echo(f"建议图标阈值：{threshold:.2f}")
     if not cal.valid:
         typer.echo(
-            "提示：截图中未找到金色齿轮，请让浮漂处于互动距离内，并保持交互图标可见。",
+            "提示：识别范围内未找到金色齿轮，请检查水面选区、互动距离和交互图标。",
             err=True,
         )
         if save:
             typer.echo("校准未保存", err=True)
             raise typer.Exit(code=1)
+        return
+    threshold = cal.suggested_threshold()
+    typer.echo(f"建议图标阈值：{threshold:.2f}")
     if save:
         update_config(
             lambda current: replace(

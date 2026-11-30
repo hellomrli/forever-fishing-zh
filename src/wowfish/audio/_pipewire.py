@@ -43,6 +43,14 @@ def _run_pw_dump() -> str:
         raise AudioUnavailable(f"cannot run pw-dump (is PipeWire running?): {e}") from e
 
 
+def _pw_record_supports_raw() -> bool:
+    try:
+        result = subprocess.run([PW_RECORD, "--help"], capture_output=True, check=True, timeout=3.0)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return b"--raw" in (result.stdout + b"\n" + result.stderr).split()
+
+
 def list_app_streams(*, dump: Callable[[], str] | None = None) -> list[AppStream]:
     """Every application playback stream PipeWire knows about, in dump order."""
     text = (dump or _run_pw_dump)()
@@ -143,9 +151,10 @@ class PipewireAppSource:
         self._proc: subprocess.Popen[bytes] | None = None
 
     def _default_command(self) -> list[str]:
+        raw_flag = ["--raw"] if _pw_record_supports_raw() else []
         return [
             PW_RECORD, "--target", str(self.serial), "--rate", str(self.sample_rate),
-            "--channels", "1", "--format", "f32", "--raw", "-",
+            "--channels", "1", "--format", "f32", *raw_flag, "-",
         ]  # fmt: skip
 
     def __enter__(self) -> PipewireAppSource:

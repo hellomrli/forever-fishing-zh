@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from dataclasses import replace
 
 import numpy as np
+import pytest
 
-from wowfish.audio._pipewire import AppStream, list_app_streams, pick_stream
+from wowfish.audio._pipewire import AppStream, PipewireAppSource, list_app_streams, pick_stream
 from wowfish.capture import WindowRef
 from wowfish.config import AudioConfig, Config, GameConfig, VisionConfig
 from wowfish.engine.engine import FishingEngine
@@ -187,3 +189,50 @@ def test_pipewire_parent_cycles_do_not_hang_or_select_another_client():
     stream = AppStream(1, "魔兽世界", 43, "wow.exe")
     parents = {43: 44, 44: 43}
     assert pick_stream([stream], pid=42, name="魔兽世界", parent_of=parents.get) is None
+
+
+@pytest.mark.parametrize(
+    ("stdout", "stderr", "raw_flags"),
+    [
+        (b"  -a, --raw  RAW mode\n", b"", ["--raw"]),
+        (b"", b"  -a, --raw  RAW mode\n", ["--raw"]),
+        (b"  -h, --help  Show help\n", b"", []),
+    ],
+)
+def test_pipewire_record_command_matches_installed_help(monkeypatch, stdout, stderr, raw_flags):
+    def show_help(command, **kwargs):
+        assert command == ["pw-record", "--help"]
+        return subprocess.CompletedProcess(command, 0, stdout, stderr)
+
+    monkeypatch.setattr(subprocess, "run", show_help)
+    source = PipewireAppSource(42, "game", sample_rate=48000)
+    assert source.command == [
+        "pw-record",
+        "--target",
+        "42",
+        "--rate",
+        "48000",
+        "--channels",
+        "1",
+        "--format",
+        "f32",
+        *raw_flags,
+        "-",
+    ]
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError(), subprocess.TimeoutExpired("pw-record", 3)])
+def test_pipewire_unavailable_help_omits_raw(monkeypatch, error):
+    def fail_probe(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(subprocess, "run", fail_probe)
+    assert "--raw" not in PipewireAppSource(42, "game").command
+
+
+def test_pipewire_custom_command_skips_probe(monkeypatch):
+    def unexpected_probe(*args, **kwargs):
+        pytest.fail("A custom recorder must not probe pw-record")
+
+    monkeypatch.setattr(subprocess, "run", unexpected_probe)
+    assert PipewireAppSource(42, "game", command=["custom-recorder"]).command == ["custom-recorder"]

@@ -791,14 +791,13 @@ class Presenter:
                     "请保持游戏可见"
                 )
                 frame = cap.grab()
-                x0, y0, x1, y1 = region.to_box(frame.shape[1], frame.shape[0])
                 cal = calibrate_icon_scale(
-                    frame[y0:y1, x0:x1],
+                    frame,
                     templates,
                     match_width=v.match_width,
+                    search_region=region,
                     cancel=task.stop.is_set,
                 )
-                cal = replace(cal, x=cal.x + x0, y=cal.y + y0)
                 if cal.valid or time.monotonic() >= deadline:
                     thumb, scale = image.thumbnail(frame)
                     side = max(2, round(cal.icon_size_px * scale))

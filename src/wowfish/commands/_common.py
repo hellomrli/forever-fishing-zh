@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from typing import NoReturn
+
 import typer
 
 from wowfish.config import Config, ConfigError, load_config
 from wowfish.messages import error_text
 
 
-def fail(message: str) -> None:
+def fail(message: str) -> NoReturn:
     """Print a one-line error and exit 1."""
     typer.echo(f"错误：{error_text(message)}", err=True)
     raise typer.Exit(code=1)

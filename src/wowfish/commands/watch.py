@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterator
-from dataclasses import replace
 from pathlib import Path
 from typing import Annotated
 
@@ -101,11 +100,9 @@ def watch(
             if search is None:
                 size = v.icon_size_px
                 if size == 0:
-                    x0, y0, x1, y1 = region.to_box(frame.shape[1], frame.shape[0])
                     cal = calibrate_icon_scale(
-                        frame[y0:y1, x0:x1], templates, match_width=v.match_width
+                        frame, templates, match_width=v.match_width, search_region=region
                     )
-                    cal = replace(cal, x=cal.x + x0, y=cal.y + y0)
                     if not cal.valid:
                         typer.echo(f"{t:.2f} 秒：未找到金色齿轮，继续等待")
                         continue
