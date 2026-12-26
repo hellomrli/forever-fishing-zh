@@ -26,7 +26,7 @@ CHECKLIST = (
     "5. 首次开始会自动查找图标大小；识别不稳定时，再进行图标校准、框选和录音验证。"
 )
 ICON_COMMAND = "/console SoftTargetIconGameObject 1"
-LURE_MACRO = "/use 闪光的小珠\n/use 16"
+LURE_MACRO = "#showtooltip\n/use 闪光的小珠\n/use 16"
 
 
 class RegionPicker:
@@ -404,7 +404,8 @@ class DiagnosticsPage:
             self.cal_note.configure(text="任务已结束，可以重新校准或截图。", bootstyle="secondary")
         self.error.configure(text=view.error[:320])
         self._update_region_note()
-        for item, line in zip(view.log_events, view.new_lines, strict=True):
+        for item, stamped_line in zip(view.log_events, view.new_lines, strict=True):
+            line = stamped_line.split("  ", 1)[1] if "  " in stamped_line else stamped_line
             match item:
                 case CalibrateDone(calibration=cal):
                     self._photo = image.photo_from_png(item.thumbnail_png, max_height=200)

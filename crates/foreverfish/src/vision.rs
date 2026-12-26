@@ -407,6 +407,19 @@ impl Calibration {
     pub fn valid(self) -> bool {
         self.icon.accepted(0.75) && self.prominence >= 0.25
     }
+    pub fn shortfall(self) -> String {
+        let mut short = Vec::new();
+        if self.icon.gold < GOLD_MIN {
+            short.push(format!("含金量 {:.2} 低于 {:.2}", self.icon.gold, GOLD_MIN));
+        }
+        if self.icon.score < 0.75 {
+            short.push(format!("匹配得分 {:.2} 低于 0.75", self.icon.score));
+        }
+        if self.prominence < 0.25 {
+            short.push(format!("尺度区分度 {:.2} 低于 0.25", self.prominence));
+        }
+        short.join("、")
+    }
     pub fn threshold(self) -> f32 {
         ((self.icon.score - 0.1) * 100.0).round().clamp(60.0, 90.0) / 100.0
     }
@@ -479,5 +492,27 @@ mod tests {
         assert!(matcher
             .calibrate(&scene(26, 90, 65), Region::default(), &cancel)
             .is_err());
+    }
+
+    #[test]
+    fn calibration_shortfall_explains_failed_gates() {
+        let rejected = Calibration {
+            icon: IconMatch {
+                score: 0.65,
+                x: 10,
+                y: 10,
+                size: 29,
+                gold: 0.05,
+            },
+            native_size: 29,
+            prominence: 0.10,
+        };
+        assert!(!rejected.valid());
+        let reason = rejected.shortfall();
+        assert!(
+            reason.contains("含金量")
+                && reason.contains("匹配得分")
+                && reason.contains("尺度区分度")
+        );
     }
 }

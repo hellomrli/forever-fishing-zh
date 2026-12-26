@@ -21,7 +21,9 @@ from wowfish.config import (
     Config,
     ConfigError,
     GameConfig,
+    Keypress,
     VisionConfig,
+    keypress_problems,
     load_config,
     recover_config,
     update_config,
@@ -40,6 +42,11 @@ CALIBRATE_WATCH_S = 30.0
 def _source_alive(source: Any) -> bool:
     alive = getattr(source, "is_alive", None)
     return bool(alive is not None and alive())
+
+
+def stamp(text: str) -> str:
+    """Prefix a GUI or console log line with the local wall-clock time."""
+    return f"{time.strftime('%H:%M:%S')}  {text}"
 
 
 def describe(event: ev.Event) -> str:
@@ -63,6 +70,7 @@ def describe(event: ev.Event) -> str:
                 "jump": "跳跃",
                 "quit": "退出",
                 "lure": "使用鱼饵",
+                "renew": "补充鱼饵 / 食物",
             }
             return f"按键 {key}：{action.get(why, '交互')}"
         case ev.Caught():
@@ -270,10 +278,13 @@ class Presenter:
         self._selected_window: Any = None
         self.config_error = ""
         try:
-            self.cfg = load_config()[0]
+            self.cfg, warnings = load_config()
+            for warning in warnings:
+                logger.warning(warning)
         except ConfigError as e:
             self.config_error = error_text(str(e))
             self.cfg = Config(game=GameConfig(), vision=VisionConfig(), audio=AudioConfig())
+        self.skip_keypresses = False
         self._results: queue.Queue[object] = queue.Queue()
         self._thread: EngineThread | None = None
         self._meter: _Meter | None = None
@@ -317,10 +328,8 @@ class Presenter:
         self.error = ""
         return backup
 
-    def save_keys(
-        self, cast_key: str, interact_key: str, quit_key: str = "", lure_key: str = ""
-    ) -> None:
-        normalized = [keys.normalize_key(k) for k in (cast_key, interact_key, quit_key, lure_key)]
+    def save_keys(self, cast_key: str, interact_key: str, quit_key: str = "") -> None:
+        normalized = [keys.normalize_key(k) for k in (cast_key, interact_key, quit_key)]
         for name in (*normalized[:2], *(k for k in normalized[2:] if k)):
             if not keys.is_supported_key(name):
                 raise ValueError(f"不支持键位 {name!r}；可用字母、数字、F1–F12 和空格")
@@ -329,8 +338,41 @@ class Presenter:
             cast_key=normalized[0],
             interact_key=normalized[1],
             quit_key=normalized[2],
-            lure_key=normalized[3],
         )
+
+    @staticmethod
+    def parse_keypresses(rows: list[tuple[str, str, str]]) -> tuple[Keypress, ...]:
+        """Parse Setup tab rows (key, every_minutes, cast_s), skipping blank rows."""
+        entries: list[Keypress] = []
+        for n, (key, minutes, cast_s) in enumerate(rows, 1):
+            key, minutes, cast_s = key.strip(), minutes.strip(), cast_s.strip()
+            if not (key or minutes or cast_s):
+                continue
+            try:
+                entries.append(Keypress(keys.normalize_key(key), float(minutes), float(cast_s)))
+            except ValueError:
+                raise ValueError(f"第 {n} 行：周期和等待时间必须为数字") from None
+        return tuple(entries)
+
+    def save_keypresses(self, rows: list[tuple[str, str, str]]) -> tuple[Keypress, ...]:
+        entries = self.parse_keypresses(rows)
+        problems = keypress_problems(entries)
+        if problems:
+            n, problem = problems[0]
+            raise ValueError(f"第 {n} 行：{error_text(problem)}")
+        self._update("game", keypress=entries)
+        return self.cfg.game.keypress
+
+    def save_run_settings(self, **values: Any) -> None:
+        self._update("run", **values)
+
+    def set_skip_keypresses(self, skip: bool) -> None:
+        """Hold timed keys (lures, food) for now; a running bot obeys from its next cast."""
+        self.skip_keypresses = skip
+        if self._thread is not None:
+            setter = getattr(self._thread.engine, "set_skip_keypresses", None)
+            if setter is not None:
+                setter(skip)
 
     def save_game_settings(self, **values: Any) -> None:
         self._update("game", **values)
@@ -502,12 +544,21 @@ class Presenter:
         except Exception as e:
             self._results.put(WorkerFailed("开始", str(e)))
             return
+        setter = getattr(engine, "set_skip_keypresses", None)
+        if setter is not None:
+            setter(self.skip_keypresses)
         self.error = self.audio_name = ""
         self.stats = ev.Stats(0.0).as_line()
         self.trace = ScoreTrace(version=self.trace.version + 1)
         self._thread = EngineThread(engine)
         self._thread.start()
-        self.state, self.did, self.next = State.IDLE.name, "已启动", "请切回选中的游戏客户端"
+        self.state, self.did, self.next = (
+            State.IDLE.name,
+            "已启动",
+            "后台模式已开启，勿最小化游戏窗口"
+            if self.cfg.run.background
+            else "请切回选中的游戏客户端",
+        )
 
     def stop(self) -> None:
         self._pending_audio = None
@@ -557,8 +608,9 @@ class Presenter:
                     self.trace.version += 1
                     continue
                 items.append(event)
-                lines.append(describe(event))
-                logger.debug(lines[-1])
+                text = describe(event)
+                logger.debug(text)
+                lines.append(stamp(text))
                 self._apply(event)
             if not self._thread.is_alive() and q.empty():
                 source = getattr(self._thread.engine, "audio", None)
@@ -588,8 +640,8 @@ class Presenter:
                 item = item.item
             items.append(item)
             line = self._describe_result(item)
-            lines.append(line)
             logger.debug(line)
+            lines.append(stamp(line))
         return View(
             self.state,
             self.did,
@@ -653,6 +705,13 @@ class Presenter:
                 self.last_calibration = item
                 if cal.valid:
                     return f"校准成功：{cal.icon_size_px} 像素，得分 {cal.score:.2f}；点击保存校准"
+                if cal.score > 0 and hasattr(cal, "shortfall"):
+                    reason = cal.shortfall()
+                    if reason:
+                        return (
+                            f"未找到有效金色齿轮（最佳候选 {cal.icon_size_px} 像素，"
+                            f"得分 {cal.score:.2f}；{reason}）；请调整镜头或手动框选水面范围"
+                        )
                 return "未找到金色齿轮；请打开交互图标、靠近浮漂，或手动框选水面范围"
             case VerifyDone(report=r):
                 if r.stands_out:

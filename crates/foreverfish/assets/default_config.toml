@@ -9,15 +9,18 @@ interact_key = "f"
 session_minutes = 0
 # 可选：动作条上包含 /quit 的宏键。
 quit_key = ""
-# 可选：使用鱼饵并执行 /use 16 的宏键。
-lure_key = ""
-# 鱼饵持续时间（分钟）。
-lure_minutes = 10.0
 # 留空自动发现中文和英文客户端；也可填写自定义窗口标题。
 window_title = ""
 # Windows 全局快捷键；只能使用 F1–F12，留空关闭，不能与动作键冲突。
 pause_hotkey = "f8"
 stop_hotkey = "f9"
+# 可选：在两竿之间定时按下的鱼饵或食物 Buff 键，每项独立计时。
+# 鱼饵常用等待 6 秒，钓鱼食物常用等待 11 秒；在设置页保存会写入行内数组形式。
+#
+# [[game.keypress]]
+# key = "3"
+# every_minutes = 10
+# cast_s = 6
 
 [vision]
 # 图标尺寸；0 表示自动校准。
@@ -52,9 +55,11 @@ cast_timeout_s = 30.0
 pause_min_s = 0.5
 pause_max_s = 2.0
 key_hold_ms = 60
-lure_cast_s = 6.0
 # 状态检查间隔（秒），可以被“停止”立即中断。
 tick_interval_s = 0.02
+# Windows 后台钓鱼：允许游戏被其他窗口遮挡（不要最小化）时继续钓鱼。
+# 需在游戏声音设置中开启“后台声音”；按键时自动切到游戏，抛竿后交还焦点。
+background = false
 
 [behavior]
 # 以下可选行为默认关闭。

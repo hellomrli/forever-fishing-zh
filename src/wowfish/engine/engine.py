@@ -27,7 +27,7 @@ from wowfish.capture import (
     macos,
     refresh_window,
 )
-from wowfish.config import Config
+from wowfish.config import Config, Keypress
 from wowfish.engine import events as ev
 from wowfish.engine.behavior import Behavior
 from wowfish.engine.state import State
@@ -47,6 +47,7 @@ JUMP_LANDING_S = (1.0, 1.5)  # Fishing cannot be cast mid-air; wait this long af
 MEASURE_AFTER_S = 1.5  # Let the bobber land before matching or measuring its gear.
 ICON_LOST_S = 1.0  # Allow the 0.8 s audio fingerprint to arrive before acting on icon flicker.
 PICKUP_WAIT_S = 0.5  # Let auto-loot finish before sending the next cast.
+FOCUS_WAIT_S = 1.0  # How long a background focus borrow waits before giving up.
 CALIBRATE_EVERY_S = 1.0
 QUIT_WAIT_S = 30.0  # away from an inn, /quit counts down 20 s before the game closes
 QUIT_TRIES = 3  # quit key presses before giving up on closing the game
@@ -98,6 +99,7 @@ class FishingEngine:
         self._real_sleep = sleep is time.sleep
         self._stop_event = threading.Event()
         self._user_paused = threading.Event()
+        self._skip_keypresses = threading.Event()
         self._rng = rng or random.Random()
         self.behavior = Behavior(cfg.behavior, cfg.run.key_hold_ms, self._rng)
         self.session_s = cfg.game.session_minutes * 60.0 if session_s is None else session_s
@@ -109,6 +111,9 @@ class FishingEngine:
         self.stats = ev.Stats(0.0)
         self.started: float | None = None
         self._stop = False
+        self._borrowed = False
+        self._focus_token: object | None = None
+        self._focus_denied = False
         self._t_cast = 0.0
         self._listen_at = 0.0
         self._icon_xy: tuple[int, int] | None = None
@@ -120,7 +125,8 @@ class FishingEngine:
         self._last_listen = 0.0
         self._last_scores_sent = 0.0
         self._best_heard: tuple[str, float] = ("", -1.0)  # best clip score since the icon was found
-        self._lure_at: float | None = None  # when the lure last finished applying
+        # Per game.keypress entry: when its last press finished applying; None = not yet.
+        self._renewed_at: list[float | None] = [None] * len(cfg.game.keypress)
         self._last_window_refresh = -math.inf
         self._disappeared_since: float | None = None
         self._audio_retries = 0
@@ -128,6 +134,9 @@ class FishingEngine:
         self._last_acquire = -math.inf
         self._last_calibrate = -math.inf
         self._recast_pending = False
+        self._scan_ended_after = 0.0
+        self._scan_in_time = False
+        self._measure_note = ""
 
     # -- public ------------------------------------------------------------------------------
 
@@ -150,6 +159,17 @@ class FishingEngine:
         else:
             self.pause()
 
+    @property
+    def skip_keypresses(self) -> bool:
+        return self._skip_keypresses.is_set()
+
+    def set_skip_keypresses(self, skip: bool) -> None:
+        """Hold timed keys (lures, food) while `skip`; safe to call from another thread."""
+        if skip:
+            self._skip_keypresses.set()
+        else:
+            self._skip_keypresses.clear()
+
     def run(self) -> None:
         try:
             if self._stop:
@@ -167,6 +187,7 @@ class FishingEngine:
                 while self.state is not State.STOPPED:
                     self.step()
         finally:
+            self._return_focus()
             self.capturer.close()
             close_input = getattr(self.input, "close", None)  # e.g. a Wayland virtual keyboard
             if close_input is not None:
@@ -199,17 +220,75 @@ class FishingEngine:
         if self.state is not State.STOPPED and not self._stop:
             self._wait(max(0.0, self.cfg.run.tick_interval_s - (self._clock() - now)))
 
+    # -- focus handoff (Windows background fishing) ------------------------------------------
+
+    def _borrow_focus(self) -> bool:
+        """Bring the game to the front for a key press in background mode, remembering the prior
+        foreground window. Returns False when focus is denied, paused, or minimized."""
+        if self._stop or self._user_paused.is_set() or self.window.minimized:
+            return False
+        if self.input.is_game_focused(self.window) is True:
+            self._focus_denied = False
+            return True
+        current_focus = getattr(self.input, "current_focus", None)
+        focus_window = getattr(self.input, "focus_window", None)
+        if focus_window is None:
+            return False
+        token = current_focus() if current_focus is not None and not self._borrowed else None
+        focus_window(self.window)
+        deadline = self._clock() + FOCUS_WAIT_S
+        while self.input.is_game_focused(self.window) is not True:
+            if (
+                self._stop
+                or self._user_paused.is_set()
+                or self.window.minimized
+                or self._clock() >= deadline
+            ):
+                return False
+            self._sleep(min(self.cfg.run.tick_interval_s, SLEEP_SLICE_S))
+        if not self._borrowed:
+            self._borrowed = True
+            self._focus_token = token
+        self._focus_denied = False
+        return True
+
+    def _return_focus(self) -> None:
+        """Hand focus back to the window it was borrowed from, unless the user already moved."""
+        if not self._borrowed:
+            return
+        self._borrowed = False
+        token, self._focus_token = self._focus_token, None
+        restore = getattr(self.input, "restore_focus", None)
+        if restore is not None and self.input.is_game_focused(self.window) is True:
+            restore(token)
+
     # -- the loop body -----------------------------------------------------------------------
 
     def _pause_if_needed(self) -> bool:
         focused = self.input.is_game_focused(self.window)
-        if focused is not True or self.window.minimized or self._user_paused.is_set():
+        background = self.cfg.run.background
+        if focused is True:
+            self._focus_denied = False
+        need_pause = self.window.minimized or self._user_paused.is_set()
+        if not background:
+            need_pause = need_pause or (focused is not True)
+        elif self._focus_denied:
+            need_pause = True
+        if need_pause:
+            self._return_focus()
             if self.state is not State.PAUSED:
                 self.state = State.PAUSED
                 self._icon_xy = None
                 self._recast_pending = False
                 self.detector.reset()
-                reason = msg("user_pause") if self._user_paused.is_set() else UNFOCUSED
+                if self._user_paused.is_set():
+                    reason = msg("user_pause")
+                elif self.window.minimized:
+                    reason = msg("minimized")
+                elif self._focus_denied:
+                    reason = msg("focus_denied")
+                else:
+                    reason = UNFOCUSED
                 self._emit(ev.Paused(self._t(), reason))
             return True
         return False
@@ -246,13 +325,16 @@ class FishingEngine:
         # Starting and resuming preserve an existing cast; after pickup the next cast is due.
         if not self._recast_pending and self._check_icon(now):
             return
-        if self._lure_due(now):
-            self._apply_lure()
-            return  # still IDLE: the next step casts
+        due = self._due_keypress(now)
+        if due is not None:
+            self._renew(*due)
+            return  # still IDLE: the next step renews the next due key, or casts
         if self.behavior.jump():
             if not self._press(self.cfg.behavior.jump_key, "jump"):
                 return
-            if not self._wait(self._rng.uniform(*JUMP_LANDING_S), watch_focus=True):
+            if not self._wait(
+                self._rng.uniform(*JUMP_LANDING_S), watch_focus=not self.cfg.run.background
+            ):
                 return
             now = self._clock()
             if not self._recast_pending and self._check_icon(now):
@@ -267,6 +349,7 @@ class FishingEngine:
             clear()
         if not self._press(key, "cast"):
             return
+        self._return_focus()
         self._recast_pending = False
         self.stats = ev.Stats(
             self._t(), self.stats.casts + 1, self.stats.catches, self.stats.misses,
@@ -276,6 +359,9 @@ class FishingEngine:
         self._listen_at = self._t_cast
         self._last_acquire = -math.inf
         self._icon_xy = None
+        self._scan_ended_after = 0.0
+        self._scan_in_time = False
+        self._measure_note = ""
         limit = max(MEASURE_AFTER_S, self.cfg.run.icon_timeout_s)
         self._change(
             State.CASTING,
@@ -294,7 +380,14 @@ class FishingEngine:
         if self._check_icon(now):
             return
         if self._clock() - self._t_cast >= self.cfg.run.icon_timeout_s:
-            self._emit(ev.Timeout(self._t(), "icon", self.cfg.run.icon_timeout_s))
+            notes = [self._measure_note]
+            if self._scan_ended_after > 0 and not self._scan_in_time:
+                notes.append(
+                    f"图标扫描在抛竿后 {self._scan_ended_after:.1f} 秒才结束，"
+                    f"超过允许的 {self.cfg.run.icon_timeout_s:g} 秒；建议在诊断页缩小水面识别范围"
+                )
+            detail = "；".join(note for note in notes if note)
+            self._emit(ev.Timeout(self._t(), "icon", self.cfg.run.icon_timeout_s, detail))
             self._miss(msg("no_icon"))
 
     def _check_icon(self, now: float) -> bool:
@@ -330,10 +423,19 @@ class FishingEngine:
             self._last_calibrate = now
             x0, y0, x1, y1 = region.to_box(frame.shape[1], frame.shape[0])
             cal = self._calibrate(frame[y0:y1, x0:x1], match_width=self.cfg.vision.match_width)
+            ended = self._clock()
             cal = replace(cal, x=cal.x + x0, y=cal.y + y0)
+            if self.state is State.CASTING:
+                elapsed_after_cast = ended - self._t_cast
+                self._scan_ended_after = max(self._scan_ended_after, elapsed_after_cast)
+                self._scan_in_time |= elapsed_after_cast <= self.cfg.run.icon_timeout_s
             if cal.valid and not self._stop and not self._user_paused.is_set():
                 self._use_calibration(cal)
                 return IconMatch(cal.score, cal.x, cal.y, cal.icon_size_px, cal.gold)
+            if self.state is State.CASTING and not cal.valid and cal.score > 0:
+                shortfall = cal.shortfall() if hasattr(cal, "shortfall") else ""
+                what = f"最佳候选（{cal.icon_size_px} 像素，得分 {cal.score:.2f}）被拒"
+                self._measure_note = f"{what}：{shortfall}" if shortfall else what
         return None
 
     def _use_calibration(self, cal: Any) -> None:
@@ -343,6 +445,7 @@ class FishingEngine:
         self._on_calibrated(cal)
 
     def _found(self, frame: np.ndarray, m: Any) -> None:
+        self._return_focus()
         if self.state is not State.CASTING:
             # A cast already in progress at start/resume has no known delivery timestamp.
             self._listen_at = self._clock()
@@ -431,26 +534,33 @@ class FishingEngine:
             msg("loot", seconds=PICKUP_WAIT_S),
         )
 
-    # -- lure --------------------------------------------------------------------------------
+    # -- timed keypresses (lures, food, buffs) -----------------------------------------------
 
-    def _lure_due(self, now: float) -> bool:
-        if not self.cfg.game.lure_key:
-            return False
-        return self._lure_at is None or now - self._lure_at >= self.cfg.game.lure_minutes * 60.0
+    def _due_keypress(self, now: float) -> tuple[int, Keypress] | None:
+        """The first game.keypress entry, in list order, never pressed yet or whose buff has run
+        out; None when nothing is due, or while skipped by the Fish tab checkbox."""
+        if self._skip_keypresses.is_set():
+            return None
+        for i, kp in enumerate(self.cfg.game.keypress):
+            last = self._renewed_at[i]
+            if last is None or now - last >= kp.every_minutes * 60.0:
+                return i, kp
+        return None
 
-    def _apply_lure(self) -> None:
-        """Press the lure macro and wait out its cast. The bot cannot see the bags or the buff,
-        so the macro does nothing when the lure is missing and this just refreshes on a timer."""
-        key, wait = self.cfg.game.lure_key, self.cfg.run.lure_cast_s
-        if not self._press(key, "lure"):
+    def _renew(self, i: int, kp: Keypress) -> None:
+        """Press one timed key and wait out its cast (or meal). Only called between casts, so no
+        cast or loot is interrupted. Only records completion after an uninterrupted wait."""
+        if not self._press(kp.key, "renew"):
             return
+        if self.cfg.run.background and kp.cast_s >= 1.0:
+            self._return_focus()
         self._change(
             State.IDLE,
-            msg("lure", key=key),
-            msg("lure_wait", seconds=wait, minutes=self.cfg.game.lure_minutes),
+            msg("renew", key=kp.key),
+            msg("renew_wait", seconds=kp.cast_s, minutes=kp.every_minutes),
         )
-        if self._wait(wait, watch_focus=True):
-            self._lure_at = self._clock()
+        if self._wait(kp.cast_s, watch_focus=not self.cfg.run.background):
+            self._renewed_at[i] = self._clock()
 
     # -- helpers -----------------------------------------------------------------------------
 
@@ -568,6 +678,10 @@ class FishingEngine:
             return False
         if why != "quit" and self._stop_at_session_limit(starting_cast=why != "bite"):
             return False
+        if self.cfg.run.background and not self._borrow_focus():
+            self._focus_denied = True
+            self._pause_if_needed()
+            return False
         self.input.press_key(key, self.behavior.hold_s())
         self._emit(ev.KeyPressed(self._t(), key, why))
         return True
@@ -588,6 +702,8 @@ class FishingEngine:
         rest = self.behavior.break_s(self._clock())
         if rest > 0 and self.session_s != 0:  # a break never outlasts the session
             rest = min(rest, max(0.0, self.session_s - self._elapsed()))
+        if rest > 0 or pause > 0:
+            self._return_focus()
         if self._time_up():
             nxt = msg("time_quit") if self.cfg.game.quit_key else msg("time_up")
         elif rest > 0:
@@ -596,7 +712,7 @@ class FishingEngine:
             nxt = msg("recast", seconds=pause)
         self._change(State.IDLE, did, nxt)
         self._icon_xy = None
-        self._wait(rest + pause, watch_focus=True)
+        self._wait(rest + pause, watch_focus=not self.cfg.run.background)
 
     def _wait(self, seconds: float, *, watch_focus: bool = False) -> bool:
         """Return whether the wait completed; gameplay delays also pause on focus loss."""
@@ -605,6 +721,9 @@ class FishingEngine:
             deadline = min(deadline, self.started + self.session_s)
         while not self._stop:
             if watch_focus and self._pause_if_needed():
+                return False
+            if self.cfg.run.background and self.window.minimized:
+                self._pause_if_needed()
                 return False
             if self._user_paused.is_set() and self.state is not State.PAUSED:
                 return False
@@ -702,6 +821,7 @@ class FishingEngine:
     def _finish(self, reason: str) -> None:
         if self.state is State.STOPPED:
             return
+        self._return_focus()
         self._emit_stats()
         self.state = State.STOPPED
         self._emit(ev.Stopped(self._t(), reason))
@@ -836,10 +956,11 @@ def build_engine(
     audio: Any = ThreadedSource(audio_factory(), factory=audio_factory)
     if record_audio is not None:
         audio = RecordingSource(audio, record_audio)
+    capturer = get_capturer(window, own_pixels=True) if cfg.run.background else get_capturer(window)
     return FishingEngine(
         cfg,
         window,
-        capturer=get_capturer(window),
+        capturer=capturer,
         input_device=get_input_device(window),
         audio_source=audio,
         detector=detector,

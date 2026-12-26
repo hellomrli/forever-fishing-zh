@@ -43,6 +43,17 @@ class Calibration:
             and self.prominence >= PROMINENCE_MIN
         )
 
+    def shortfall(self) -> str:
+        """Each gate the measurement fell short of, in Chinese; "" when valid."""
+        short = []
+        if self.gold < GOLD_MIN:
+            short.append(f"含金量 {self.gold:.2f} 低于 {GOLD_MIN}")
+        if self.score < MIN_VALID_SCORE:
+            short.append(f"匹配得分 {self.score:.2f} 低于 {MIN_VALID_SCORE}")
+        if self.prominence < PROMINENCE_MIN:
+            short.append(f"尺度区分度 {self.prominence:.2f} 低于 {PROMINENCE_MIN}")
+        return "、".join(short)
+
     def suggested_threshold(self) -> float:
         return float(min(0.9, max(0.6, round(self.score - 0.10, 2))))
 

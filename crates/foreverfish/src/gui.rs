@@ -1,6 +1,6 @@
 use crate::{
     audio::{Device, Report},
-    config::{Config, Game, Store},
+    config::{normalize_key, Behavior, Config, Game, Keypress, Run, Store},
     engine::{State, Stats},
     paths::Paths,
     platform::{self, Hotkey, Hotkeys, Window},
@@ -20,10 +20,117 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+struct LureInfo {
+    zh_name: &'static str,
+    en_name: &'static str,
+    bonus: u32,
+    minutes: u32,
+}
+
+const LURES: &[LureInfo] = &[
+    LureInfo {
+        zh_name: "闪光的小珠",
+        en_name: "Shiny Bauble",
+        bonus: 25,
+        minutes: 10,
+    },
+    LureInfo {
+        zh_name: "夜色虫",
+        en_name: "Nightcrawlers",
+        bonus: 50,
+        minutes: 10,
+    },
+    LureInfo {
+        zh_name: "水下诱鱼透镜",
+        en_name: "Aquadynamic Fish Lens",
+        bonus: 50,
+        minutes: 10,
+    },
+    LureInfo {
+        zh_name: "明亮的小珠",
+        en_name: "Bright Baubles",
+        bonus: 75,
+        minutes: 10,
+    },
+    LureInfo {
+        zh_name: "食肉虫",
+        en_name: "Flesh Eating Worm",
+        bonus: 75,
+        minutes: 10,
+    },
+    LureInfo {
+        zh_name: "水下诱鱼器",
+        en_name: "Aquadynamic Fish Attractor",
+        bonus: 100,
+        minutes: 5,
+    },
+];
+
+#[derive(Clone, Debug, PartialEq)]
+struct KeypressDraftRow {
+    key: String,
+    every_minutes: String,
+    cast_s: String,
+}
+
+impl KeypressDraftRow {
+    fn from_config(kp: &Keypress) -> Self {
+        Self {
+            key: kp.key.clone(),
+            every_minutes: format_number(kp.every_minutes),
+            cast_s: format_number(kp.cast_s),
+        }
+    }
+    fn blank() -> Self {
+        Self {
+            key: String::new(),
+            every_minutes: "10".into(),
+            cast_s: "6".into(),
+        }
+    }
+}
+
+fn format_number(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-6 {
+        format!("{}", v.round() as i64)
+    } else {
+        format!("{v}")
+    }
+}
+
+fn parse_keypress_rows(rows: &[KeypressDraftRow]) -> Result<Vec<Keypress>> {
+    let mut entries = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let key = row.key.trim();
+        let minutes = row.every_minutes.trim();
+        let cast_s = row.cast_s.trim();
+        if key.is_empty() && minutes.is_empty() && cast_s.is_empty() {
+            continue;
+        }
+        let every_minutes: f64 = minutes
+            .parse()
+            .with_context(|| format!("定时按键第 {} 行：周期必须为数字", index + 1))?;
+        let cast_s: f64 = cast_s
+            .parse()
+            .with_context(|| format!("定时按键第 {} 行：等待时间必须为数字", index + 1))?;
+        entries.push(Keypress {
+            key: normalize_key(key),
+            every_minutes,
+            cast_s,
+        });
+    }
+    Ok(entries)
+}
+
 pub struct App {
     pub(crate) page: usize,
     pub(crate) config: Config,
     game_draft: Game,
+    keypress_draft: Vec<KeypressDraftRow>,
+    background_draft: bool,
+    vision_threshold_draft: f32,
+    run_draft: Run,
+    behavior_draft: Behavior,
     pub(crate) config_error: Option<String>,
     store: Store,
     paths: Paths,
@@ -35,6 +142,8 @@ pub struct App {
     state: State,
     stats: Stats,
     manual_paused: bool,
+    skip_keypresses: bool,
+    lure_macros_open: bool,
     source: String,
     fallback: String,
     message: String,
@@ -138,9 +247,20 @@ impl App {
                 .append(true)
                 .open(log_path)?,
         );
+        let keypress_draft = config
+            .game
+            .keypress
+            .iter()
+            .map(KeypressDraftRow::from_config)
+            .collect();
         let mut app = Self {
             page: 0,
             game_draft: config.game.clone(),
+            keypress_draft,
+            background_draft: config.run.background,
+            vision_threshold_draft: config.vision.icon_threshold,
+            run_draft: config.run.clone(),
+            behavior_draft: config.behavior.clone(),
             config,
             config_error,
             store,
@@ -153,6 +273,8 @@ impl App {
             state: State::Stopped,
             stats: Stats::default(),
             manual_paused: false,
+            skip_keypresses: false,
+            lure_macros_open: false,
             source: "尚未打开音频".into(),
             fallback: String::new(),
             message: "选择客户端，确认游戏键位后开始".into(),
@@ -189,9 +311,24 @@ impl App {
         Ok(app)
     }
 
+    fn sync_drafts_from_config(&mut self) {
+        self.game_draft = self.config.game.clone();
+        self.keypress_draft = self
+            .config
+            .game
+            .keypress
+            .iter()
+            .map(KeypressDraftRow::from_config)
+            .collect();
+        self.background_draft = self.config.run.background;
+        self.vision_threshold_draft = self.config.vision.icon_threshold;
+        self.run_draft = self.config.run.clone();
+        self.behavior_draft = self.config.behavior.clone();
+    }
+
     fn log(&mut self, message: impl Into<String>) {
         let text = message.into();
-        let line = format!("[{}] {text}", timestamp());
+        let line = format!("[{}] {text}", platform::local_hms());
         let _ = writeln!(self.journal, "{line}");
         let _ = self.journal.flush();
         self.logs.push_back(line);
@@ -258,8 +395,8 @@ impl App {
         anyhow::ensure!(self.config_error.is_none(), "请先修复或恢复配置文件");
         let config = self.store.load()?;
         let window = self.require_window()?;
-        self.game_draft = config.game.clone();
         self.config = config.clone();
+        self.sync_drafts_from_config();
         self.manual_paused = false;
         self.stats = Stats::default();
         self.graph.clear();
@@ -269,6 +406,7 @@ impl App {
             config,
             window,
             store: self.store.clone(),
+            skip_keypresses: self.skip_keypresses,
         });
         Ok(())
     }
@@ -280,16 +418,86 @@ impl App {
         Ok(())
     }
     fn save_game_settings(&mut self) -> Result<()> {
-        let game = self.game_draft.clone();
+        let mut game = self.game_draft.clone();
+        game.keypress = self.config.game.keypress.clone();
         self.save(|cfg| cfg.game = game)?;
+        self.game_draft = self.config.game.clone();
         self.register_hotkeys();
         self.refresh_windows();
+        Ok(())
+    }
+    fn save_keypresses(&mut self) -> Result<()> {
+        let entries = parse_keypress_rows(&self.keypress_draft)?;
+        self.save(|cfg| cfg.game.keypress = entries)?;
+        self.game_draft.keypress = self.config.game.keypress.clone();
+        self.keypress_draft = self
+            .config
+            .game
+            .keypress
+            .iter()
+            .map(KeypressDraftRow::from_config)
+            .collect();
+        self.message = format!(
+            "已保存 {} 条定时按键，下次开始时生效",
+            self.config.game.keypress.len()
+        );
+        self.log(self.message.clone());
         Ok(())
     }
     fn button(&mut self, ui: &mut egui::Ui, label: &str) -> bool {
         let response = ui.button(label);
         self.controls.push((label.into(), response.rect));
         response.clicked()
+    }
+    fn save_button(&mut self, ui: &mut egui::Ui, label: &str, unsaved: bool) -> bool {
+        let text = if unsaved {
+            RichText::new(format!("{label}（未保存）")).color(Color32::from_rgb(250, 193, 84))
+        } else {
+            RichText::new(label)
+        };
+        let button = if unsaved {
+            egui::Button::new(text).stroke(Stroke::new(1.5_f32, Color32::from_rgb(250, 193, 84)))
+        } else {
+            egui::Button::new(text)
+        };
+        let response = ui.add(button);
+        self.controls.push((label.into(), response.rect));
+        response.clicked()
+    }
+    fn game_settings_unsaved(&self) -> bool {
+        let d = &self.game_draft;
+        let s = &self.config.game;
+        normalize_key(&d.cast_key) != normalize_key(&s.cast_key)
+            || normalize_key(&d.interact_key) != normalize_key(&s.interact_key)
+            || normalize_key(&d.quit_key) != normalize_key(&s.quit_key)
+            || normalize_key(&d.pause_hotkey) != normalize_key(&s.pause_hotkey)
+            || normalize_key(&d.stop_hotkey) != normalize_key(&s.stop_hotkey)
+            || d.session_minutes != s.session_minutes
+            || d.window_title.trim() != s.window_title.trim()
+    }
+    fn keypresses_unsaved(&self) -> bool {
+        match parse_keypress_rows(&self.keypress_draft) {
+            Ok(parsed) => {
+                let saved: Vec<_> = self
+                    .config
+                    .game
+                    .keypress
+                    .iter()
+                    .map(|kp| Keypress {
+                        key: normalize_key(&kp.key),
+                        every_minutes: kp.every_minutes,
+                        cast_s: kp.cast_s,
+                    })
+                    .collect();
+                parsed != saved
+            }
+            Err(_) => true,
+        }
+    }
+    fn run_behavior_unsaved(&self) -> bool {
+        let mut draft = self.run_draft.clone();
+        draft.background = self.config.run.background;
+        draft != self.config.run || self.behavior_draft != self.config.behavior
     }
     fn handle(&mut self, event: Event, context: &egui::Context) {
         match event {
@@ -332,6 +540,7 @@ impl App {
                     self.config.vision.icon_size_px = calibration.icon.size;
                     self.config.vision.icon_native_size = calibration.native_size;
                     self.config.vision.icon_threshold = calibration.threshold();
+                    self.vision_threshold_draft = self.config.vision.icon_threshold;
                 }
                 self.message = format!(
                     "校准：{} 像素，得分 {:.2}，尺度区分 {:.2}",
@@ -429,6 +638,12 @@ impl App {
             if self.button(ui, "停止") {
                 self.manager.stop();
             }
+            if ui
+                .checkbox(&mut self.skip_keypresses, "跳过鱼饵与食物")
+                .changed()
+            {
+                self.manager.set_skip_keypresses(self.skip_keypresses);
+            }
             ui.label(format!(
                 "{} 暂停 / 继续 · {} 停止",
                 self.config.game.pause_hotkey.to_uppercase(),
@@ -440,7 +655,11 @@ impl App {
         );
         ui.label("齿轮不存在就抛竿，存在就等待；听到咬钩声音立即按拾取键起杆。");
         ui.small("起杆后 0.5 秒继续抛竿；默认 30 秒无咬钩声音就重抛，即使齿轮仍在。");
-        ui.small("切出或最小化游戏会自动暂停，恢复后先检查齿轮。");
+        ui.small(if self.config.run.background {
+            "后台钓鱼已开启：游戏被遮挡时仍可继续（请勿最小化，游戏内需开启“后台声音”）。"
+        } else {
+            "切出或最小化游戏会自动暂停，恢复后先检查齿轮。"
+        });
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             for (label, value) in [
@@ -584,7 +803,6 @@ impl App {
                 for (label, key) in [
                     ("抛竿键", &mut self.game_draft.cast_key),
                     ("拾取 / 起杆键", &mut self.game_draft.interact_key),
-                    ("补饵宏键（可留空）", &mut self.game_draft.lure_key),
                     ("退出宏键（可留空）", &mut self.game_draft.quit_key),
                     ("暂停 / 继续快捷键", &mut self.game_draft.pause_hotkey),
                     ("停止快捷键", &mut self.game_draft.stop_hotkey),
@@ -598,13 +816,6 @@ impl App {
                     egui::DragValue::new(&mut self.game_draft.session_minutes).range(0..=100000),
                 );
                 ui.end_row();
-                ui.label("补饵周期（分钟）");
-                ui.add(
-                    egui::DragValue::new(&mut self.game_draft.lure_minutes)
-                        .range(0.1..=1440.0)
-                        .speed(0.1),
-                );
-                ui.end_row();
                 ui.label("自定义窗口标题（可留空）");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.game_draft.window_title)
@@ -612,58 +823,133 @@ impl App {
                 );
                 ui.end_row();
             });
-        if self.button(ui, "保存游戏设置") {
+        let game_unsaved = self.game_settings_unsaved();
+        if self.save_button(ui, "保存游戏设置", game_unsaved) {
             let result = self.save_game_settings();
             self.feedback(result);
         }
+
+        ui.separator();
+        ui.heading("鱼饵与食物（定时按键）");
+        ui.label("可配置任意数量的鱼饵宏或钓鱼食物键，按各自周期在两竿之间独立续期。鱼饵常用 6 秒，食物常用 11 秒。");
+        if self.button(ui, "鱼饵宏参考（中 / 英文）") {
+            self.lure_macros_open = true;
+        }
+        let mut remove_index = None;
+        if !self.keypress_draft.is_empty() {
+            egui::Grid::new("keypress-rows")
+                .num_columns(6)
+                .spacing([10.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("按键");
+                    ui.label("周期（分）");
+                    ui.label("食物预设");
+                    ui.label("鱼饵预设");
+                    ui.label("等待（秒）");
+                    ui.label("");
+                    ui.end_row();
+                    for (index, row) in self.keypress_draft.iter_mut().enumerate() {
+                        ui.add(egui::TextEdit::singleline(&mut row.key).desired_width(72.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut row.every_minutes).desired_width(72.0),
+                        );
+                        let is_food = row.cast_s.trim() == "11";
+                        let food_btn = egui::Button::new("食物 11s").selected(is_food);
+                        if ui.add(food_btn).clicked() {
+                            row.cast_s = "11".into();
+                        }
+                        let is_lure = row.cast_s.trim() == "6";
+                        let lure_btn = egui::Button::new("鱼饵 6s").selected(is_lure);
+                        if ui.add(lure_btn).clicked() {
+                            row.cast_s = "6".into();
+                        }
+                        ui.add(egui::TextEdit::singleline(&mut row.cast_s).desired_width(64.0));
+                        if ui.button("删除").clicked() {
+                            remove_index = Some(index);
+                        }
+                        ui.end_row();
+                    }
+                });
+        }
+        if let Some(index) = remove_index {
+            self.keypress_draft.remove(index);
+        }
+        ui.horizontal_wrapped(|ui| {
+            if self.button(ui, "添加一行") {
+                self.keypress_draft.push(KeypressDraftRow::blank());
+            }
+            let kp_unsaved = self.keypresses_unsaved();
+            if self.save_button(ui, "保存定时按键", kp_unsaved) {
+                let result = self.save_keypresses();
+                self.feedback(result);
+            }
+        });
+
+        ui.separator();
+        ui.heading("后台钓鱼（Windows）");
+        ui.checkbox(
+            &mut self.background_draft,
+            "后台钓鱼：允许游戏被其他窗口遮挡时继续钓鱼（实验性）",
+        );
+        ui.small("开启后通过窗口捕获读取被遮挡的游戏画面，按键时短暂切回游戏，抛竿后交还焦点。请在游戏声音设置中开启“后台声音”，且勿最小化游戏。");
+        let bg_unsaved = self.background_draft != self.config.run.background;
+        if self.save_button(ui, "保存后台设置", bg_unsaved) {
+            let background = self.background_draft;
+            let result = self.save(|cfg| cfg.run.background = background);
+            if result.is_ok() {
+                self.run_draft.background = background;
+            }
+            self.feedback(result);
+        }
+
         ui.separator();
         ui.heading("金色齿轮识别");
         ui.label("齿轮存在时持续监听，声音命中后立即起杆。识别范围与声音阈值在诊断页调整。");
-        ui.add(
-            egui::Slider::new(&mut self.config.vision.icon_threshold, 0.5..=0.99).text("图标阈值"),
-        );
-        if self.button(ui, "保存识别设置") {
-            let threshold = self.config.vision.icon_threshold;
+        ui.add(egui::Slider::new(&mut self.vision_threshold_draft, 0.5..=0.99).text("图标阈值"));
+        let vision_unsaved =
+            (self.vision_threshold_draft - self.config.vision.icon_threshold).abs() > 1e-4;
+        if self.save_button(ui, "保存识别设置", vision_unsaved) {
+            let threshold = self.vision_threshold_draft;
             let result = self.save(|cfg| {
                 cfg.vision.icon_threshold = threshold;
             });
             self.feedback(result);
         }
+
         ui.separator();
         ui.collapsing("等待与可选行为", |ui| {
             egui::Grid::new("run-settings")
                 .num_columns(2)
                 .show(ui, |ui| {
                     for (label, value) in [
-                        ("抛竿后齿轮等待（秒）", &mut self.config.run.icon_timeout_s),
-                        ("无咬钩声音重抛（秒）", &mut self.config.run.cast_timeout_s),
-                        ("补饵等待（秒）", &mut self.config.run.lure_cast_s),
-                        ("漏检重试间隔下限（秒）", &mut self.config.run.pause_min_s),
-                        ("漏检重试间隔上限（秒）", &mut self.config.run.pause_max_s),
+                        ("抛竿后齿轮等待（秒）", &mut self.run_draft.icon_timeout_s),
+                        ("无咬钩声音重抛（秒）", &mut self.run_draft.cast_timeout_s),
+                        ("漏检重试间隔下限（秒）", &mut self.run_draft.pause_min_s),
+                        ("漏检重试间隔上限（秒）", &mut self.run_draft.pause_max_s),
                     ] {
                         ui.label(label);
                         ui.add(egui::DragValue::new(value).range(0.0..=600.0).speed(0.1));
                         ui.end_row();
                     }
                     ui.label("按键时长（毫秒）");
-                    ui.add(egui::DragValue::new(&mut self.config.run.key_hold_ms).range(10..=500));
+                    ui.add(egui::DragValue::new(&mut self.run_draft.key_hold_ms).range(10..=500));
                     ui.end_row();
                     for (label, value) in [
                         (
                             "休息频率下限（分钟）",
-                            &mut self.config.behavior.break_every_min_minutes,
+                            &mut self.behavior_draft.break_every_min_minutes,
                         ),
                         (
                             "休息频率上限（分钟，0 关闭）",
-                            &mut self.config.behavior.break_every_max_minutes,
+                            &mut self.behavior_draft.break_every_max_minutes,
                         ),
                         (
                             "休息时长下限（分钟）",
-                            &mut self.config.behavior.break_min_minutes,
+                            &mut self.behavior_draft.break_min_minutes,
                         ),
                         (
                             "休息时长上限（分钟）",
-                            &mut self.config.behavior.break_max_minutes,
+                            &mut self.behavior_draft.break_max_minutes,
                         ),
                     ] {
                         ui.label(label);
@@ -672,32 +958,39 @@ impl App {
                     }
                     ui.label("按键时长抖动（毫秒）");
                     ui.add(
-                        egui::DragValue::new(&mut self.config.behavior.key_hold_jitter_ms)
+                        egui::DragValue::new(&mut self.behavior_draft.key_hold_jitter_ms)
                             .range(0..=490),
                     );
                     ui.end_row();
                 });
             ui.add(
-                egui::Slider::new(&mut self.config.behavior.jump_chance, 0.0..=1.0)
+                egui::Slider::new(&mut self.behavior_draft.jump_chance, 0.0..=1.0)
                     .text("抛竿前跳跃概率"),
             );
             ui.horizontal(|ui| {
                 ui.label("跳跃键");
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.config.behavior.jump_key)
+                    egui::TextEdit::singleline(&mut self.behavior_draft.jump_key)
                         .desired_width(130.0),
                 );
             });
-            if self.button(ui, "保存等待与可选行为") {
-                let run = self.config.run.clone();
-                let behavior = self.config.behavior.clone();
+            let rb_unsaved = self.run_behavior_unsaved();
+            if self.save_button(ui, "保存等待与可选行为", rb_unsaved) {
+                let mut run = self.run_draft.clone();
+                run.background = self.config.run.background;
+                let behavior = self.behavior_draft.clone();
                 let result = self.save(|cfg| {
                     cfg.run = run;
                     cfg.behavior = behavior;
                 });
+                if result.is_ok() {
+                    self.run_draft = self.config.run.clone();
+                    self.behavior_draft = self.config.behavior.clone();
+                }
                 self.feedback(result);
             }
         });
+
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             ui.label("界面字体缩放");
@@ -711,7 +1004,7 @@ impl App {
         if self.button(ui, "备份并恢复默认配置") {
             let result = self.store.recover().and_then(|backup| {
                 self.config = self.store.load()?;
-                self.game_draft = self.config.game.clone();
+                self.sync_drafts_from_config();
                 self.config_error = None;
                 self.message = format!("已恢复默认配置，原配置备份：{}", backup.display());
                 self.log(self.message.clone());
@@ -723,12 +1016,48 @@ impl App {
         }
     }
 
+    fn lure_macros_window(&mut self, context: &egui::Context) {
+        if !self.lure_macros_open {
+            return;
+        }
+        let mut open = self.lure_macros_open;
+        egui::Window::new("鱼饵宏参考（中 / 英文）")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(640.0)
+            .show(context, |ui| {
+                ui.label("复制到游戏内 /macro 新建宏并拖到动作条；/use 16 表示涂在主手鱼竿上。");
+                ui.separator();
+                egui::Grid::new("lure-macro-grid")
+                    .num_columns(4)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        for lure in LURES {
+                            ui.label(format!("{}\n{}", lure.zh_name, lure.en_name));
+                            ui.label(format!("+{} 钓鱼，{} 分钟", lure.bonus, lure.minutes));
+                            let zh_macro = format!("#showtooltip\n/use {}\n/use 16", lure.zh_name);
+                            let en_macro = format!("#showtooltip\n/use {}\n/use 16", lure.en_name);
+                            if ui.button("复制中文宏").clicked() {
+                                ui.ctx().copy_text(zh_macro);
+                                self.message = format!("已复制中文宏：{}", lure.zh_name);
+                            }
+                            if ui.button("复制英文宏").clicked() {
+                                ui.ctx().copy_text(en_macro);
+                                self.message = format!("已复制英文宏：{}", lure.en_name);
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+        self.lure_macros_open = open;
+    }
+
     fn diagnostics_page(&mut self, ui: &mut egui::Ui) {
         ui.heading("校准与诊断");
         ui.label("先启用交互图标和自动拾取，在游戏里确认键位与宏，再校准自己的浮漂。");
         for (label, command) in [
             ("启用金色齿轮", "/console SoftTargetIconGameObject 1"),
-            ("补饵宏示例", "/use 闪光的小珠\n/use 16"),
+            ("补饵宏示例", "#showtooltip\n/use 闪光的小珠\n/use 16"),
             ("退出宏示例", "/quit"),
         ] {
             ui.horizontal_wrapped(|ui| {
@@ -838,7 +1167,7 @@ impl App {
                 let path = self
                     .paths
                     .cache
-                    .join(format!("recording-{}.wav", timestamp()));
+                    .join(format!("recording-{}.wav", epoch_secs()));
                 self.wav_path = path.display().to_string();
                 self.request(Task::Record {
                     config: self.config.clone(),
@@ -901,6 +1230,9 @@ impl App {
                             cfg.vision.icon_threshold = cal.threshold();
                         })
                     });
+                if result.is_ok() {
+                    self.vision_threshold_draft = self.config.vision.icon_threshold;
+                }
                 self.feedback(result);
             }
             if self.button(ui, "截图并框选水面") {
@@ -944,7 +1276,7 @@ impl App {
                 });
             }
             if self.button(ui, "导出日志") {
-                let path = self.paths.logs.join(format!("export-{}.log", timestamp()));
+                let path = self.paths.logs.join(format!("export-{}.log", epoch_secs()));
                 let result = fs::write(
                     &path,
                     self.logs.iter().cloned().collect::<Vec<_>>().join("\n"),
@@ -1136,6 +1468,7 @@ impl eframe::App for App {
                 });
         });
         self.region_window(context);
+        self.lure_macros_window(context);
         if let Some(mut smoke) = self.smoke.take() {
             smoke.after_frame(self, context);
             self.smoke = Some(smoke);
@@ -1144,7 +1477,7 @@ impl eframe::App for App {
     }
 }
 
-fn timestamp() -> u64 {
+fn epoch_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1194,5 +1527,40 @@ mod tests {
         assert!(app.save_game_settings().is_err());
         assert!(app.hotkeys.is_some());
         assert_eq!(app.config.game.cast_key, "2");
+    }
+
+    #[test]
+    fn keypress_draft_saves_valid_rows_and_tracks_unsaved_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::new(
+            &egui::Context::default(),
+            Paths::in_root(directory.path()).unwrap(),
+            None,
+            Some(directory.path().join("smoke.json")),
+        )
+        .unwrap();
+        assert!(!app.keypresses_unsaved());
+        app.keypress_draft.push(KeypressDraftRow {
+            key: "3".into(),
+            every_minutes: "5".into(),
+            cast_s: "6".into(),
+        });
+        app.keypress_draft.push(KeypressDraftRow {
+            key: "4".into(),
+            every_minutes: "30".into(),
+            cast_s: "11".into(),
+        });
+        assert!(app.keypresses_unsaved());
+        app.save_keypresses().unwrap();
+        assert!(!app.keypresses_unsaved());
+        assert_eq!(app.config.game.keypress.len(), 2);
+        assert_eq!(app.store.load().unwrap().game.keypress.len(), 2);
+        app.keypress_draft.push(KeypressDraftRow {
+            key: "3".into(),
+            every_minutes: "10".into(),
+            cast_s: "6".into(),
+        });
+        assert!(app.save_keypresses().is_err());
+        assert_eq!(app.config.game.keypress.len(), 2);
     }
 }

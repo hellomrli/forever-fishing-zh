@@ -67,6 +67,14 @@ class FishPage:
         self.stop.pack(side="left")
         self.state = tb.Label(controls, text="待机", bootstyle="info", padding=(12, 4))
         self.state.pack(side="left", padx=8)
+        self.skip_keypresses = tb.BooleanVar(value=presenter.skip_keypresses)
+        self.skip_check = tb.Checkbutton(
+            controls,
+            text="跳过鱼饵与食物",
+            variable=self.skip_keypresses,
+            command=lambda: self.p.set_skip_keypresses(bool(self.skip_keypresses.get())),
+        )
+        self.skip_check.pack(side="left", padx=(8, 0))
         self.hotkeys = wrapped_label(f, bootstyle="secondary")
         self.hotkeys.pack(fill="x")
         self.error = wrapped_label(f, bootstyle="warning")
@@ -167,10 +175,14 @@ class FishPage:
         self.error.configure(text=view.error[:320])
         self.source.configure(text=f"音频来源：{view.audio_name or '开始或试听后显示实际来源'}")
         g = self.p.cfg.game
+        mode = (
+            "后台钓鱼已开启（按键时自动切到游戏，勿最小化）"
+            if self.p.cfg.run.background
+            else "切出游戏会自动暂停，切回后先检查齿轮"
+        )
         self.hotkeys.configure(
             text=f"暂停 / 继续：{g.pause_hotkey.upper() or '未设置'}    "
-            f"停止：{g.stop_hotkey.upper() or '未设置'}"
-            "    切出游戏会自动暂停，切回后先检查齿轮"
+            f"停止：{g.stop_hotkey.upper() or '未设置'}    {mode}"
         )
         self.start.configure(state="disabled" if view.running or view.working else "normal")
         self.pause.configure(

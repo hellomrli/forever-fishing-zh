@@ -171,7 +171,11 @@ pub fn main() -> Result<()> {
                 Region::from_config(&config.vision),
                 &Cancel::default(),
             )?;
-            ensure!(cal.valid(), "未找到具有尺度区分的金色齿轮：{cal:?}");
+            ensure!(
+                cal.valid(),
+                "未找到具有尺度区分的金色齿轮（{}）：{cal:?}",
+                cal.shortfall()
+            );
             if save {
                 store.update(|cfg| {
                     cfg.vision.icon_size_px = cal.icon.size;
@@ -188,6 +192,7 @@ pub fn main() -> Result<()> {
                         config: config.clone(),
                         window: select(pid)?,
                         store: store.clone(),
+                        skip_keypresses: false,
                     },
                     0,
                     false,

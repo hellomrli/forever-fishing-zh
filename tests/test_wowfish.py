@@ -6,7 +6,9 @@ system, or Tk is touched, so a failure means the code or the assets changed, not
 from __future__ import annotations
 
 import itertools
+import queue
 import random
+import re
 import subprocess
 import sys
 import tomllib
@@ -15,6 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import tomlkit
 from loguru import logger
 from typer.testing import CliRunner
@@ -26,6 +29,7 @@ from wowfish.audio.clips import build_fingerprints, load_reference_clips
 from wowfish.audio.detector import BiteDetector, BiteEvent, detector_for
 from wowfish.audio.features import DEFAULT_MEL
 from wowfish.capture import WindowRef, _quartz, _wayland, _x11
+from wowfish.capture._own import WindowPixelsCapturer
 from wowfish.capture._quartz import frontmost_pid, pick_quartz_window
 from wowfish.capture._wayland import pick_hyprland_window
 from wowfish.cli import _setup_logging, app
@@ -33,9 +37,12 @@ from wowfish.config import (
     AudioConfig,
     BehaviorConfig,
     Config,
+    ConfigError,
     GameConfig,
+    Keypress,
     RunConfig,
     VisionConfig,
+    add_missing_settings,
     ensure_config_file,
     load_config,
     save_config,
@@ -43,11 +50,13 @@ from wowfish.config import (
 from wowfish.engine.engine import FishingEngine, unsupported_platform
 from wowfish.engine.state import State
 from wowfish.errors import PermissionMissing
+from wowfish.gui.lures import LURES, macro
 from wowfish.gui.presenter import Presenter, describe
 from wowfish.input import _quartz as input_quartz
 from wowfish.input import get_input_device
 from wowfish.input._wayland import keycodes_from_keymap
 from wowfish.input.keys import MAC_KEYCODES, SUPPORTED_KEYS
+from wowfish.vision.calibrate import Calibration
 from wowfish.vision.matcher import IconMatch, IconMatcher
 from wowfish.vision.template import load_icon_templates, template_for_size
 
@@ -561,19 +570,277 @@ def test_session_limit_quits_the_game_only_when_asked():
     assert any("已保留游戏窗口" in line for line in lines)
 
 
-def test_lure_is_put_on_first_and_renewed_when_it_runs_out():
-    """With a lure key set, the bot presses it before the very first cast, waits out its cast
-    time, and presses it again once lure_minutes have passed, never sooner and never more than
-    one cast cycle later. Without a lure key it never presses one."""
-    game = GameConfig(lure_key="3", lure_minutes=1.0)
-    pond, lines = _fish(BehaviorConfig(), 200 / 60, game)
-    lures = [t for t, key, _ in pond.pressed if key == "3"]
-    (first_t, first_key, _), (cast_t, cast_key, _) = pond.pressed[:2]
-    assert (first_key, cast_key) == ("3", "1") and first_t < 1  # lure first, then cast
-    assert cast_t - first_t >= RunConfig().lure_cast_s - 1e-6  # ...after its cast time
-    assert len(lures) >= 3
-    for before, after in itertools.pairwise(lures):
-        assert 60.0 <= after - before <= 60.0 + RunConfig().lure_cast_s + 10.0, lures
-    assert any("已按 3 使用鱼饵" in line for line in lines)
-    pond, _ = _fish(BehaviorConfig(), 200 / 60)
-    assert "3" not in {k for _, k, _ in pond.pressed}
+def test_timed_keys_are_pressed_between_casts_and_obey_skip_toggle():
+    """Every timed keypress runs before the first cast in order and renews on its own clock
+    between casts. When skipped, timed keys pause until unticked, then overdue ones run in order."""
+    game = GameConfig(keypress=(Keypress("3", 1.0, 6.0), Keypress("4", 2.0, 2.0)))
+    pond, lines = _fish(BehaviorConfig(), 5, game)
+    (t3, k3, _), (t4, k4, _), (t1, k1, _) = pond.pressed[:3]
+    assert (k3, k4, k1) == ("3", "4", "1") and t3 < 1
+    assert t4 - t3 >= 6.0 - 1e-6 and t1 - t4 >= 2.0 - 1e-6
+    for key, every, slack in (("3", 60.0, 8.0), ("4", 120.0, 8.0)):
+        presses = [t for t, k, _ in pond.pressed if k == key]
+        assert len(presses) >= 2, key
+        for before, after in itertools.pairwise(presses):
+            assert every <= after - before <= every + slack + 10.0, (key, presses)
+    assert any("已按 3 补充鱼饵 / 食物" in line for line in lines)
+    pond, _ = _fish(BehaviorConfig(), 5)
+    assert {k for _, k, _ in pond.pressed} == {"1", "f"}
+
+    pond = _Pond()
+    cfg = Config(game=game, vision=VisionConfig(), audio=AudioConfig())
+    engine = FishingEngine(
+        cfg,
+        WindowRef("World of Warcraft", 1, 0, 0, 320, 200, handle=1),
+        capturer=pond,
+        input_device=pond,
+        audio_source=pond,
+        detector=pond,
+        matcher=pond,
+        clock=lambda: pond.t,
+        sleep=pond.sleep,
+        rng=random.Random(7),
+    )
+    engine.set_skip_keypresses(True)
+    while pond.t < 180 and engine.state is not State.STOPPED:
+        if engine.skip_keypresses and pond.t >= 120:
+            engine.set_skip_keypresses(False)
+        engine.step()
+    renewals = [(t, k) for t, k, _ in pond.pressed if k in ("3", "4")]
+    assert renewals and all(120 <= t < 155 for t, _ in renewals), renewals
+    assert [k for _, k in renewals[:2]] == ["3", "4"]
+
+
+def test_timed_keypresses_load_validate_and_migrate_legacy_lure(tmp_path):
+    path = tmp_path / "config.toml"
+
+    def load(text: str) -> tuple[Config, list[str]]:
+        path.write_text(text, encoding="utf-8")
+        return load_config(path)
+
+    blocks = (
+        '[game]\ncast_key = "1"\n\n'
+        '[[game.keypress]]\nkey = "3"\nevery_minutes = 5\n\n'
+        '[[game.keypress]]\nkey = "F4"\nevery_minutes = 30\ncast_s = 12\n'
+    )
+    cfg, warnings = load(blocks)
+    assert warnings == []
+    assert cfg.game.keypress == (Keypress("3", 5.0, 6.0), Keypress("F4", 30.0, 12.0))
+    inline = (
+        '[game]\nkeypress = [{ key = "3", every_minutes = 5 }, '
+        '{ key = "F4", every_minutes = 30, cast_s = 12 }]\n'
+    )
+    assert load(inline) == (cfg, [])
+
+    for body, message in (
+        ('key = "ctrl"', "game.keypress[1].key must be a supported key name"),
+        ('key = "3"\nevery_minutes = 0', "game.keypress[1].every_minutes must be positive"),
+        ('key = "3"\ncast_s = -1', "game.keypress[1].cast_s must be 0 or positive"),
+        ("every_minutes = 5", "game.keypress[1].key is required"),
+        ('key = "3"\n[[game.keypress]]\nkey = "3"', "game.keypress[2].key is already used"),
+        ('key = "f8"', "不能与游戏操作键冲突"),
+    ):
+        with pytest.raises(ConfigError, match=re.escape(message)):
+            load(f"[[game.keypress]]\n{body}\n")
+
+    legacy = (
+        '[game]\nlure_key = "3"\nlure_minutes = 5\n\n'
+        "[run]\nlure_cast_s = 8\n\n"
+        '[[game.keypress]]\nkey = "4"\n'
+    )
+    cfg, warnings = load(legacy)
+    assert cfg.game.keypress == (Keypress("3", 5.0, 8.0), Keypress("4", 10.0, 6.0))
+    assert len(warnings) == 1 and "lure_key" in warnings[0]
+    save_config(cfg, path)
+    written = tomllib.loads(path.read_text(encoding="utf-8"))
+    assert "lure_key" not in written["game"] and "lure_cast_s" not in written["run"]
+    assert load_config(path) == (cfg, [])
+
+    quiet = '[game]\nlure_key = ""\nlure_minutes = 10.0\n\n[run]\nlure_cast_s = 6.0\n'
+    assert load(quiet)[0].game.keypress == ()
+    assert load(quiet)[1] == []
+
+
+def test_new_game_settings_land_before_the_keypress_blocks(tmp_path, monkeypatch):
+    template = tmp_path / "default_config"
+    template.write_text(
+        default_config_path()
+        .read_text(encoding="utf-8")
+        .replace('cast_key = "1"\n', 'cast_key = "1"\n# A later setting.\nlater = 1\n'),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("wowfish.config.default_config_path", lambda: template)
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[game]\ncast_key = "7"\n\n[[game.keypress]]\nkey = "3"\n\n[vision]\nmatch_width = 1920\n',
+        encoding="utf-8",
+    )
+    added = add_missing_settings(path)
+    assert "game.later" in added
+    merged = tomllib.loads(path.read_text(encoding="utf-8"))
+    assert merged["game"]["later"] == 1
+    assert merged["game"]["keypress"] == [{"key": "3"}]
+
+
+def test_gui_log_lines_carry_the_time(monkeypatch, tmp_path):
+    from wowfish.engine import events as ev
+
+    monkeypatch.setenv("FOREVERFISH_HOME", str(tmp_path))
+    p = Presenter(
+        list_devices=lambda: [],
+        find_window=lambda _: WindowRef("魔兽世界", 1, 0, 0, 320, 200, handle=1),
+        build_engine=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no game")),
+    )
+    try:
+        p.start()
+        events: queue.Queue[ev.Event] = queue.Queue()
+        events.put(ev.Caught(1.0))
+        p._thread = SimpleNamespace(
+            events=events,
+            engine=SimpleNamespace(detector=SimpleNamespace(level_dbfs=-120.0, last_scores=())),
+            is_alive=lambda: False,
+        )
+        debug: list[str] = []
+        sink = logger.add(lambda m: debug.append(m.record["message"]), level="DEBUG")
+        try:
+            lines = p.poll().new_lines
+        finally:
+            logger.remove(sink)
+        assert lines and all(re.match(r"^\d\d:\d\d:\d\d  ", line) for line in lines)
+        assert any(line[10:] == describe(ev.Caught(1.0)) for line in lines)
+        assert describe(ev.Caught(1.0)) in debug
+    finally:
+        p._thread = None
+        p.shutdown()
+
+
+def test_setup_tab_saves_timed_keypress_rows_and_names_bad_rows(monkeypatch, tmp_path):
+    monkeypatch.setenv("FOREVERFISH_HOME", str(tmp_path))
+    path = tmp_path / "config" / "config.toml"
+    path.parent.mkdir()
+    path.write_text('[game]\nlure_key = "3"\n', encoding="utf-8")
+    p = Presenter(list_devices=lambda: [], find_window=lambda _: None)
+    try:
+        assert p.cfg.game.keypress == (Keypress("3", 10.0, 6.0),)
+        saved = p.save_keypresses([("", "", ""), (" F4 ", "5", "6"), ("5", "30", "11")])
+        assert saved == (Keypress("f4", 5.0, 6.0), Keypress("5", 30.0, 11.0))
+        written = tomllib.loads(path.read_text(encoding="utf-8"))
+        assert "lure_key" not in written["game"]
+        for rows, message in (
+            ([("3", "ten", "6")], "第 1 行"),
+            ([("3", "10", "6"), ("ctrl", "10", "6")], "第 2 行"),
+            ([("3", "0", "6")], "第 1 行"),
+            ([("3", "10", "-1")], "第 1 行"),
+            ([("3", "10", "6"), ("3", "5", "6")], "第 2 行"),
+        ):
+            with pytest.raises(ValueError, match=re.escape(message)):
+                p.save_keypresses(rows)
+        assert load_config(path)[0].game.keypress == saved
+    finally:
+        p.shutdown()
+
+
+def test_calibration_shortfall_and_slow_scan_timeout_detail():
+    bad = Calibration(40, 42, 0.70, 5, 5, gold=0.05, prominence=0.10)
+    assert not bad.valid
+    shortfall = bad.shortfall()
+    assert "含金量" in shortfall and "匹配得分" in shortfall and "尺度区分度" in shortfall
+
+    pond = _Pond()
+    pond.bobber = False
+
+    def slow_flat(frame, **_kw):
+        pond.t += 4.5
+        return Calibration(40, 42, 0.84, 5, 5, gold=0.3, prominence=0.10)
+
+    cfg = Config(
+        GameConfig(), VisionConfig(), AudioConfig(), RunConfig(pause_min_s=0, pause_max_s=0)
+    )
+    engine = FishingEngine(
+        cfg,
+        WindowRef("魔兽世界", 1, 0, 0, 320, 200, handle=1),
+        capturer=pond,
+        input_device=pond,
+        audio_source=pond,
+        detector=pond,
+        matcher=None,
+        calibrate=slow_flat,
+        clock=lambda: pond.t,
+        sleep=pond.sleep,
+    )
+    engine.step()  # initial presence check + cast
+    pond.t = engine._t_cast + 1.6
+    engine.step()  # slow scan finishes > 4.0 s after cast -> timeout with detail
+    lines = [describe(e) for e in list(engine.events.queue)]
+    assert any("尺度区分度 0.10 低于 0.25" in line and "缩小水面识别范围" in line for line in lines)
+
+
+def test_background_fishing_borrows_returns_focus_and_uses_own_pixels(monkeypatch):
+    class BgPond(_Pond):
+        def __init__(self):
+            super().__init__(bite_after_s=5.0)
+            self.front = "editor"
+            self.focus_log: list[object] = []
+
+        def is_game_focused(self, window):
+            return self.front == "game"
+
+        def current_focus(self):
+            return self.front
+
+        def focus_window(self, window):
+            self.front = "game"
+            self.focus_log.append("game")
+
+        def restore_focus(self, token):
+            self.front = str(token)
+            self.focus_log.append(token)
+
+    pond = BgPond()
+    cfg = Config(
+        GameConfig(),
+        VisionConfig(),
+        AudioConfig(),
+        RunConfig(background=True, pause_min_s=0, pause_max_s=0),
+    )
+    engine = FishingEngine(
+        cfg,
+        WindowRef("魔兽世界", 1, 0, 0, 320, 200, handle=1),
+        capturer=pond,
+        input_device=pond,
+        audio_source=pond,
+        detector=pond,
+        matcher=pond,
+        clock=lambda: pond.t,
+        sleep=pond.sleep,
+        rng=random.Random(7),
+    )
+    while pond.t < 20 and engine.state is not State.STOPPED:
+        engine.step()
+    assert any(k == "f" for _, k, _ in pond.pressed)
+    assert "game" in pond.focus_log and "editor" in pond.focus_log
+    assert pond.front == "editor"
+
+    frame = np.arange(4 * 6 * 3, dtype=np.uint8).reshape(4, 6, 3)
+    shots: list[np.ndarray | None] = [frame, frame, None]
+    window = WindowRef("魔兽世界", 7, 0, 0, 6, 4, handle=42)
+    cap = WindowPixelsCapturer(lambda w: shots.pop(0) if w is window else None)
+    cap.open(window)
+    assert np.array_equal(cap.grab(), frame)
+    assert np.array_equal(cap.grab((1, 2, 3, 2)), frame[2:4, 1:4])
+    with pytest.raises(RuntimeError, match="最小化"):
+        cap.grab()
+
+    monkeypatch.setattr(capture, "linux_x11", lambda: False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert isinstance(capture.get_capturer(window, own_pixels=True), WindowPixelsCapturer)
+    assert not isinstance(capture.get_capturer(window), WindowPixelsCapturer)
+
+
+def test_lure_macros_cover_chinese_and_english_names():
+    assert len(LURES) == 6
+    for lure in LURES:
+        zh = macro(lure, english=False)
+        en = macro(lure, english=True)
+        assert f"/use {lure.zh_name}" in zh and "/use 16" in zh
+        assert f"/use {lure.en_name}" in en and "/use 16" in en

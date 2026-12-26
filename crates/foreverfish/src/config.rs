@@ -2,6 +2,7 @@ use anyhow::{bail, ensure, Context, Result};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -9,7 +10,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use toml_edit::{DocumentMut, Item, Table};
+use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
 
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -17,6 +18,32 @@ struct ConfigLock {
     // Close the file before allowing the next writer through the process mutex.
     _file: File,
     _process: MutexGuard<'static, ()>,
+}
+
+fn default_every_minutes() -> f64 {
+    10.0
+}
+fn default_cast_s() -> f64 {
+    6.0
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Keypress {
+    pub key: String,
+    #[serde(default = "default_every_minutes")]
+    pub every_minutes: f64,
+    #[serde(default = "default_cast_s")]
+    pub cast_s: f64,
+}
+
+impl Default for Keypress {
+    fn default() -> Self {
+        Self {
+            key: String::new(),
+            every_minutes: default_every_minutes(),
+            cast_s: default_cast_s(),
+        }
+    }
 }
 
 macro_rules! settings {
@@ -35,8 +62,7 @@ settings!(Game {
     interact_key: String = "f".into(),
     session_minutes: u32 = 0,
     quit_key: String = String::new(),
-    lure_key: String = String::new(),
-    lure_minutes: f64 = 10.0,
+    keypress: Vec<Keypress> = Vec::new(),
     window_title: String = String::new(),
     pause_hotkey: String = "f8".into(),
     stop_hotkey: String = "f9".into(),
@@ -64,8 +90,8 @@ settings!(Run {
     pause_min_s: f64 = 0.5,
     pause_max_s: f64 = 2.0,
     key_hold_ms: u32 = 60,
-    lure_cast_s: f64 = 6.0,
     tick_interval_s: f64 = 0.02,
+    background: bool = false,
 });
 settings!(Behavior {
     break_every_min_minutes: f64 = 0.0,
@@ -87,8 +113,12 @@ pub struct Config {
     pub behavior: Behavior,
 }
 
+pub fn normalize_key(key: &str) -> String {
+    key.trim().to_ascii_lowercase()
+}
+
 pub fn key_code(key: &str) -> Option<u16> {
-    let key = key.trim().to_ascii_lowercase();
+    let key = normalize_key(key);
     if key.len() == 1 {
         let b = key.as_bytes()[0];
         if b.is_ascii_alphanumeric() {
@@ -120,9 +150,51 @@ pub fn key_code(key: &str) -> Option<u16> {
     })
 }
 
+fn migrate_legacy_lure(raw: &mut toml::Value) -> Result<()> {
+    let Some(root) = raw.as_table_mut() else {
+        return Ok(());
+    };
+    let legacy_cast_s = root
+        .get("run")
+        .and_then(toml::Value::as_table)
+        .and_then(|run| run.get("lure_cast_s"))
+        .cloned();
+    let Some(game) = root.get_mut("game").and_then(toml::Value::as_table_mut) else {
+        return Ok(());
+    };
+    let Some(lure_key_val) = game.get("lure_key").cloned() else {
+        return Ok(());
+    };
+    let lure_key = lure_key_val
+        .as_str()
+        .context("game.lure_key 必须为字符串")?;
+    if lure_key.trim().is_empty() {
+        return Ok(());
+    }
+    let mut entry = toml::map::Map::new();
+    entry.insert("key".into(), toml::Value::String(lure_key.into()));
+    if let Some(minutes) = game.get("lure_minutes").cloned() {
+        entry.insert("every_minutes".into(), minutes);
+    }
+    if let Some(cast_s) = legacy_cast_s {
+        entry.insert("cast_s".into(), cast_s);
+    }
+    let mut entries = match game.get("keypress") {
+        None => Vec::new(),
+        Some(toml::Value::Array(items)) => items.clone(),
+        Some(_) => bail!("game.keypress 必须是表格数组"),
+    };
+    entries.insert(0, toml::Value::Table(entry));
+    game.insert("keypress".into(), toml::Value::Array(entries));
+    Ok(())
+}
+
 impl Config {
     pub fn parse(text: &str) -> Result<Self> {
-        let config: Self = toml::from_str(text).context("配置格式错误，请检查 UTF-8 TOML 文件")?;
+        let mut raw: toml::Value =
+            toml::from_str(text).context("配置格式错误，请检查 UTF-8 TOML 文件")?;
+        migrate_legacy_lure(&mut raw)?;
+        let config: Self = raw.try_into().context("配置字段类型错误，请检查配置文件")?;
         config.validate()?;
         Ok(config)
     }
@@ -132,6 +204,7 @@ impl Config {
             match value {
                 toml::Value::Float(v) => v.is_finite(),
                 toml::Value::Table(t) => t.values().all(finite),
+                toml::Value::Array(items) => items.iter().all(finite),
                 _ => true,
             }
         }
@@ -154,12 +227,10 @@ impl Config {
             key_code(&g.interact_key).is_some(),
             "互动键不能为空，且必须是支持的单键"
         );
-        for key in [&g.quit_key, &g.lure_key] {
-            ensure!(
-                key.trim().is_empty() || key_code(key).is_some(),
-                "宏键必须是支持的单键或留空"
-            );
-        }
+        ensure!(
+            g.quit_key.trim().is_empty() || key_code(&g.quit_key).is_some(),
+            "退出宏键必须是支持的单键或留空"
+        );
         let hotkeys: Vec<_> = [&g.pause_hotkey, &g.stop_hotkey]
             .into_iter()
             .filter(|k| !k.trim().is_empty())
@@ -173,13 +244,35 @@ impl Config {
             hotkeys.len() < 2 || hotkeys[0] != hotkeys[1],
             "暂停与停止快捷键不能相同"
         );
-        for key in [&g.cast_key, &g.interact_key, &g.quit_key, &g.lure_key] {
+        for key in [&g.cast_key, &g.interact_key, &g.quit_key] {
             ensure!(
                 key.trim().is_empty() || !hotkeys.contains(&key_code(key)),
                 "快捷键不能与游戏操作键冲突"
             );
         }
-        ensure!(g.lure_minutes > 0.0, "补饵周期必须大于 0");
+        let mut seen_keypress = HashSet::new();
+        for (index, kp) in g.keypress.iter().enumerate() {
+            let row = index + 1;
+            let code = key_code(&kp.key)
+                .with_context(|| format!("定时按键第 {row} 行：必须是支持的非空单键"))?;
+            let normalized = normalize_key(&kp.key);
+            ensure!(
+                seen_keypress.insert(normalized),
+                "定时按键第 {row} 行：按键与前面的条目重复"
+            );
+            ensure!(
+                !hotkeys.contains(&Some(code)),
+                "定时按键第 {row} 行：不能与全局快捷键冲突"
+            );
+            ensure!(
+                kp.every_minutes.is_finite() && kp.every_minutes > 0.0,
+                "定时按键第 {row} 行：周期必须大于 0"
+            );
+            ensure!(
+                kp.cast_s.is_finite() && kp.cast_s >= 0.0,
+                "定时按键第 {row} 行：等待时间不能小于 0"
+            );
+        }
         ensure!(
             v.icon_threshold > 0.0 && v.icon_threshold <= 1.0,
             "图标阈值必须在 (0, 1] 内"
@@ -213,7 +306,6 @@ impl Config {
             r.pause_min_s >= 0.0 && r.pause_min_s <= r.pause_max_s,
             "抛竿间隔范围无效"
         );
-        ensure!(r.lure_cast_s >= 0.0, "补饵等待不能小于 0");
         ensure!(
             (0.005..=0.2).contains(&r.tick_interval_s),
             "状态检查间隔必须在 0.005–0.2 秒内"
@@ -242,6 +334,18 @@ impl Config {
         }
         Ok(())
     }
+}
+
+fn keypress_array_item(entries: &[Keypress]) -> Item {
+    let mut array = Array::new();
+    for kp in entries {
+        let mut table = InlineTable::new();
+        table.insert("key", Value::from(normalize_key(&kp.key)));
+        table.insert("every_minutes", Value::from(kp.every_minutes));
+        table.insert("cast_s", Value::from(kp.cast_s));
+        array.push(Value::InlineTable(table));
+    }
+    Item::Value(Value::Array(array))
 }
 
 #[derive(Clone, Debug)]
@@ -317,6 +421,7 @@ impl Store {
         let _lock = self.lock()?;
         let text = self.text()?;
         let mut config = Config::parse(&text)?;
+        let before = config.clone();
         let previous = toml::to_string(&config)?.parse::<DocumentMut>()?;
         change(&mut config);
         config.validate()?;
@@ -325,6 +430,9 @@ impl Store {
         for (section, item) in replacement.iter() {
             let table = item.as_table().context("配置区段必须为表格")?;
             for (key, new) in table.iter() {
+                if section == "game" && key == "keypress" {
+                    continue;
+                }
                 // Compare typed values so untouched fields retain their original quotes,
                 // numeric formatting and comments, including omitted default fields.
                 if previous[section][key].to_string() == new.to_string() {
@@ -344,6 +452,30 @@ impl Store {
                 } else {
                     target.insert(key, new.clone());
                 }
+            }
+        }
+        let had_legacy_lure = document
+            .get("game")
+            .and_then(Item::as_table_like)
+            .is_some_and(|t| t.contains_key("lure_key") || t.contains_key("lure_minutes"))
+            || document
+                .get("run")
+                .and_then(Item::as_table_like)
+                .is_some_and(|t| t.contains_key("lure_cast_s"));
+        if config.game.keypress != before.game.keypress || had_legacy_lure {
+            let target = document
+                .entry("game")
+                .or_insert_with(|| Item::Table(Table::new()))
+                .as_table_like_mut()
+                .context("配置区段必须为表格")?;
+            target.remove("keypress");
+            target.remove("lure_key");
+            target.remove("lure_minutes");
+            if !config.game.keypress.is_empty() {
+                target.insert("keypress", keypress_array_item(&config.game.keypress));
+            }
+            if let Some(run_table) = document.get_mut("run").and_then(Item::as_table_like_mut) {
+                run_table.remove("lure_cast_s");
             }
         }
         atomic_write(&self.path, &document.to_string())?;
@@ -406,9 +538,55 @@ mod tests {
             "[vision]\nsearch_left=0.8\nsearch_right=0.5",
             "[run]\nicon_timeout_s=0.0",
             "[behavior]\nbreak_min_minutes=100\nbreak_max_minutes=10",
+            "[[game.keypress]]\nkey='ctrl'\n",
+            "[[game.keypress]]\nkey='3'\nevery_minutes=0\n",
+            "[[game.keypress]]\nkey='3'\ncast_s=-1\n",
+            "[[game.keypress]]\nkey='3'\n[[game.keypress]]\nkey='3'\n",
+            "[[game.keypress]]\nkey='f8'\n",
+            "[[game.keypress]]\nkey='3'\nevery_minutes=nan\n",
         ] {
             assert!(Config::parse(text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn migrates_legacy_lure_and_persists_timed_keypresses() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(directory.path().join("config.toml"));
+        fs::write(
+            &store.path,
+            "[game]\nlure_key='3'\nlure_minutes=5\n[run]\nlure_cast_s=8\n[[game.keypress]]\nkey='4'\n",
+        )
+        .unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(
+            loaded.game.keypress,
+            vec![
+                Keypress {
+                    key: "3".into(),
+                    every_minutes: 5.0,
+                    cast_s: 8.0,
+                },
+                Keypress {
+                    key: "4".into(),
+                    every_minutes: 10.0,
+                    cast_s: 6.0,
+                },
+            ]
+        );
+        store
+            .update(|c| {
+                c.game.keypress.push(Keypress {
+                    key: "5".into(),
+                    every_minutes: 30.0,
+                    cast_s: 11.0,
+                });
+            })
+            .unwrap();
+        let saved_text = fs::read_to_string(&store.path).unwrap();
+        assert!(!saved_text.contains("lure_key"));
+        assert!(!saved_text.contains("lure_cast_s"));
+        assert_eq!(store.load().unwrap().game.keypress.len(), 3);
     }
 
     #[test]

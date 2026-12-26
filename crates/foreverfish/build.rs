@@ -10,7 +10,7 @@ fn main() {
             .set("LegalCopyright", "MIT · Richard Franklin / hellomrli")
             .set("FileVersion", env!("CARGO_PKG_VERSION"))
             .set("ProductVersion", env!("CARGO_PKG_VERSION"))
-            .set_manifest(include_str!("windows.manifest"));
+            .set_manifest_file("windows.manifest");
         resource.compile().expect("无法编译 Windows 版本资源");
     }
 }

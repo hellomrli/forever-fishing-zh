@@ -57,7 +57,7 @@ class AudioOpened(Event):
 @dataclass(frozen=True)
 class KeyPressed(Event):
     key: str
-    why: str  # "cast" | "bite" | "jump" | "quit" | "lure"
+    why: str  # "cast" | "bite" | "jump" | "quit" | "renew"
 
 
 @dataclass(frozen=True)

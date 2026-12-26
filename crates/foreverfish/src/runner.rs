@@ -24,6 +24,7 @@ pub enum Task {
         config: Config,
         window: Window,
         store: Store,
+        skip_keypresses: bool,
     },
     Listen {
         config: Config,
@@ -108,6 +109,7 @@ struct Worker {
     task: Task,
     cancel: Cancel,
     paused: Arc<AtomicBool>,
+    skip_keypresses: Arc<AtomicBool>,
     thread: JoinHandle<()>,
 }
 
@@ -157,6 +159,19 @@ impl Manager {
             }
         }
     }
+    pub fn set_skip_keypresses(&mut self, skip: bool) {
+        if let Some(worker) = &self.active {
+            if worker.task.fishing() {
+                worker.skip_keypresses.store(skip, Ordering::Release);
+            }
+        }
+        if let Some(Task::Fishing {
+            skip_keypresses, ..
+        }) = &mut self.pending
+        {
+            *skip_keypresses = skip;
+        }
+    }
     pub fn active_name(&self) -> Option<&'static str> {
         self.active.as_ref().map(|w| w.task.name())
     }
@@ -181,15 +196,24 @@ impl Manager {
         self.next_id += 1;
         let cancel = Cancel::default();
         let paused = Arc::new(AtomicBool::new(false));
+        let initial_skip = matches!(
+            task,
+            Task::Fishing {
+                skip_keypresses: true,
+                ..
+            }
+        );
+        let skip_keypresses = Arc::new(AtomicBool::new(initial_skip));
         let work_cancel = cancel.clone();
         let work_paused = paused.clone();
+        let work_skip = skip_keypresses.clone();
         let run = task.clone();
         let sender = self.sender.clone();
         let thread = thread::spawn(move || {
             let emit = move |event| {
                 let _ = sender.send((id, event));
             };
-            if let Err(error) = run_task(run, &work_cancel, work_paused, &emit) {
+            if let Err(error) = run_task(run, &work_cancel, work_paused, work_skip, &emit) {
                 if !work_cancel.is_cancelled() {
                     emit(Event::Error(format!("{error:#}")));
                 }
@@ -201,6 +225,7 @@ impl Manager {
             task,
             cancel,
             paused,
+            skip_keypresses,
             thread,
         });
     }
@@ -427,7 +452,13 @@ fn relay(receiver: &Receiver<(u64, Event)>, emit: Emit<'_>) {
     }
 }
 
-fn run_task(task: Task, cancel: &Cancel, paused: Arc<AtomicBool>, emit: Emit<'_>) -> Result<()> {
+fn run_task(
+    task: Task,
+    cancel: &Cancel,
+    paused: Arc<AtomicBool>,
+    skip_keypresses: Arc<AtomicBool>,
+    emit: Emit<'_>,
+) -> Result<()> {
     cancel.check()?;
     emit(Event::Message(format!("正在启动{}…", task.name())));
     match task {
@@ -435,6 +466,7 @@ fn run_task(task: Task, cancel: &Cancel, paused: Arc<AtomicBool>, emit: Emit<'_>
             config,
             window,
             store,
+            ..
         } => {
             config.validate()?;
             let pid = window.pid;
@@ -445,7 +477,15 @@ fn run_task(task: Task, cancel: &Cancel, paused: Arc<AtomicBool>, emit: Emit<'_>
                 emit,
                 |stream, receiver| {
                     fish(
-                        config, window, store, stream, receiver, cancel, paused, emit,
+                        config,
+                        window,
+                        store,
+                        stream,
+                        receiver,
+                        cancel,
+                        paused,
+                        skip_keypresses,
+                        emit,
                     )
                 },
             )
@@ -538,6 +578,7 @@ fn run_task(task: Task, cancel: &Cancel, paused: Arc<AtomicBool>, emit: Emit<'_>
             let mut matcher = Matcher::new(config.vision.match_width)?;
             let started = Instant::now();
             let region = Region::from_config(&config.vision);
+            let mut best_rejected: Option<Calibration> = None;
             while started.elapsed() < Duration::from_secs(30) {
                 cancel.check()?;
                 let window = platform::refresh(&window)?.context("游戏窗口已关闭")?;
@@ -552,8 +593,19 @@ fn run_task(task: Task, cancel: &Cancel, paused: Arc<AtomicBool>, emit: Emit<'_>
                         emit(Event::Calibrated(cal));
                         return Ok(());
                     }
+                    if cal.icon.score > best_rejected.map_or(0.0, |b| b.icon.score) {
+                        best_rejected = Some(cal);
+                    }
                 }
                 cancel.wait(Duration::from_millis(250));
+            }
+            if let Some(cal) = best_rejected {
+                let reason = cal.shortfall();
+                anyhow::bail!(
+                    "30 秒内未找到有效金色齿轮（最佳候选 {} 像素，得分 {:.2}；{reason}）；请切回游戏、手动抛竿并检查识别范围",
+                    cal.icon.size,
+                    cal.icon.score
+                );
             }
             anyhow::bail!("30 秒内未找到清晰的金色齿轮；请切回游戏、手动抛竿并检查识别范围")
         }
@@ -639,6 +691,51 @@ fn scale_icon(icon: IconMatch, width: u32) -> IconMatch {
     }
 }
 
+struct FocusGuard {
+    borrowed: Option<usize>,
+    window: Window,
+}
+
+impl FocusGuard {
+    fn new(window: Window) -> Self {
+        Self {
+            borrowed: None,
+            window,
+        }
+    }
+    fn update_window(&mut self, window: Window) {
+        self.window = window;
+    }
+    fn borrow(&mut self, cancel: &Cancel) -> bool {
+        if platform::focused(&self.window) {
+            return true;
+        }
+        let prior = if self.borrowed.is_none() {
+            platform::current_focus()
+        } else {
+            None
+        };
+        if !platform::focus_window(&self.window, cancel) {
+            return false;
+        }
+        if self.borrowed.is_none() {
+            self.borrowed = prior;
+        }
+        true
+    }
+    fn release(&mut self) {
+        if let Some(token) = self.borrowed.take() {
+            platform::restore_focus(token, &self.window);
+        }
+    }
+}
+
+impl Drop for FocusGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fish(
     config: Config,
@@ -648,17 +745,23 @@ fn fish(
     receiver: &Receiver<(u64, Event)>,
     cancel: &Cancel,
     paused: Arc<AtomicBool>,
+    skip_keypresses: Arc<AtomicBool>,
     emit: Emit<'_>,
 ) -> Result<()> {
     let mut detector = Detector::new(config.audio.bite_threshold, config.audio.refractory_s)?;
     let mut matcher = Matcher::new(config.vision.match_width)?;
+    let background = config.run.background;
     let mut engine = Engine::new(config);
+    let mut focus = FocusGuard::new(window.clone());
     let start = Instant::now();
     let mut last_vision = f64::NEG_INFINITY;
     let mut last_snapshot = f64::NEG_INFINITY;
     let mut last_sweep = f64::NEG_INFINITY;
     // Best clip score since the icon was found, reported when a wait ends without a reel-in.
     let mut heard: Option<(usize, f32)> = None;
+    let mut scan_ended_after = 0.0f64;
+    let mut scan_in_time = false;
+    let mut measure_note = String::new();
     while engine.state != State::Stopped && !cancel.is_cancelled() {
         relay(receiver, emit);
         let tick = Instant::now();
@@ -667,14 +770,20 @@ fn fish(
         let mut observed = Observation {
             alive: fresh.is_some(),
             focused: false,
+            minimized: false,
             ..Default::default()
         };
         if let Some(fresh) = fresh {
             observed.resized = (window.width, window.height) != (fresh.width, fresh.height);
             window = fresh;
+            focus.update_window(window.clone());
+            observed.minimized = window.minimized;
             observed.focused = platform::focused(&window) && !window.minimized;
         }
         engine.manual_paused = paused.load(Ordering::Acquire);
+        engine.skip_keypresses = skip_keypresses.load(Ordering::Acquire);
+        let can_observe =
+            !engine.manual_paused && !observed.minimized && (background || observed.focused);
         let batch = stream.drain()?;
         // Reset together with the affected samples; a delayed Source event must not discard
         // a bite already recognised from the newly opened stream.
@@ -683,7 +792,7 @@ fn fish(
             heard = None;
         }
         for samples in batch.packets {
-            if engine.state == State::Waiting && !engine.manual_paused && observed.focused {
+            if engine.state == State::Waiting && can_observe {
                 let result = detector.feed(&samples, cancel)?;
                 observed.bite = result.bites.first().cloned().or(observed.bite);
                 for frame in &result.frames {
@@ -696,15 +805,14 @@ fn fish(
                 send_scores(&result, emit);
             }
         }
-        if observed.focused
-            && !engine.manual_paused
+        if can_observe
             && engine.wants_vision(now)
             && now - last_vision >= 0.25
             && observed.bite.is_none()
         // A recognised sound must reach the key without a scan.
         {
             last_vision = now;
-            let frame = platform::capture(&window, Region::default())?;
+            let frame = platform::capture_window(&window, Region::default(), background)?;
             let allowed = Region::from_config(&engine.cfg.vision);
             let mut found = IconMatch::none(engine.cfg.vision.icon_size_px.max(12));
             if engine.cfg.vision.icon_size_px > 0 {
@@ -717,6 +825,12 @@ fn fish(
             {
                 last_sweep = now;
                 let cal = matcher.calibrate(&frame, allowed, cancel)?;
+                let ended = start.elapsed().as_secs_f64();
+                if engine.state == State::Casting {
+                    let after_cast = (ended - engine.cast_at()).max(0.0);
+                    scan_ended_after = scan_ended_after.max(after_cast);
+                    scan_in_time |= after_cast <= engine.cfg.run.icon_timeout_s;
+                }
                 if cal.valid() {
                     engine.cfg.vision.icon_size_px = cal.icon.size;
                     engine.cfg.vision.icon_native_size = cal.native_size;
@@ -732,9 +846,37 @@ fn fish(
                         )));
                     }
                     emit(Event::Calibrated(cal));
+                } else if engine.state == State::Casting && cal.icon.score > 0.0 {
+                    let shortfall = cal.shortfall();
+                    measure_note = if shortfall.is_empty() {
+                        format!(
+                            "最佳候选（{} 像素，得分 {:.2}）被拒",
+                            cal.icon.size, cal.icon.score
+                        )
+                    } else {
+                        format!(
+                            "最佳候选（{} 像素，得分 {:.2}）被拒：{shortfall}",
+                            cal.icon.size, cal.icon.score
+                        )
+                    };
                 }
             }
             observed.icon = Some(found);
+            if engine.state == State::Casting {
+                let mut notes = Vec::new();
+                if !measure_note.is_empty() {
+                    notes.push(measure_note.clone());
+                }
+                if scan_ended_after > 0.0 && !scan_in_time {
+                    notes.push(format!(
+                        "图标扫描在抛竿后 {scan_ended_after:.1} 秒才结束，超过允许的 {:.1} 秒；建议缩小水面识别范围",
+                        engine.cfg.run.icon_timeout_s
+                    ));
+                }
+                if !notes.is_empty() {
+                    observed.scan_note = Some(notes.join("；"));
+                }
+            }
             if found.accepted(engine.cfg.vision.icon_threshold)
                 && matches!(engine.state, State::Idle | State::Jump | State::Casting)
             {
@@ -747,13 +889,15 @@ fn fish(
         // Recheck focus and manual pause after a potentially expensive calibration pass.
         observed.focused &= platform::focused(&window);
         engine.manual_paused = paused.load(Ordering::Acquire);
+        engine.skip_keypresses = skip_keypresses.load(Ordering::Acquire);
         let previous = engine.state;
         let mut actions: VecDeque<_> = engine.tick(start.elapsed().as_secs_f64(), observed).into();
         while let Some(action) = actions.pop_front() {
             match action {
                 Action::Press { key, hold_ms } => {
-                    let sent = !paused.load(Ordering::Acquire)
-                        && platform::press(&window, &key, hold_ms, cancel)?;
+                    let ready =
+                        !paused.load(Ordering::Acquire) && (!background || focus.borrow(cancel));
+                    let sent = ready && platform::press(&window, &key, hold_ms, cancel)?;
                     if sent {
                         engine.key_pressed(start.elapsed().as_secs_f64());
                     } else {
@@ -761,6 +905,7 @@ fn fish(
                         actions = engine.key_cancelled().into();
                     }
                 }
+                Action::ReturnFocus => focus.release(),
                 Action::ResetDetection => {
                     detector.reset();
                     let _ = stream.drain()?;
@@ -769,6 +914,11 @@ fn fish(
                     emit(Event::Message(message))
                 }
             }
+        }
+        if previous != State::Casting && engine.state == State::Casting {
+            scan_ended_after = 0.0;
+            scan_in_time = false;
+            measure_note.clear();
         }
         if matches!(previous, State::Idle | State::Jump | State::Casting)
             && engine.state == State::Waiting
@@ -797,6 +947,7 @@ fn fish(
         let interval = Duration::from_secs_f64(engine.cfg.run.tick_interval_s);
         cancel.wait(interval.saturating_sub(tick.elapsed()));
     }
+    focus.release();
     Ok(())
 }
 
@@ -864,6 +1015,7 @@ mod tests {
             task,
             cancel,
             paused: Arc::new(AtomicBool::new(false)),
+            skip_keypresses: Arc::new(AtomicBool::new(false)),
             thread,
         });
         manager.next_id = 2;

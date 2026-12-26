@@ -10,7 +10,7 @@ import threading
 import tomllib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import MISSING, asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +22,7 @@ from tomlkit.items import Comment, Key, Table, Whitespace
 
 from wowfish import paths
 from wowfish.assets import default_config_path
-from wowfish.input.keys import is_supported_key
+from wowfish.input.keys import is_supported_key, normalize_key
 
 _LINE_RE = re.compile(r"\(at line (\d+), column \d+\)")
 _WRITE_LOCK = threading.RLock()
@@ -41,15 +41,21 @@ class ConfigError(Exception):
 
 
 @dataclass(frozen=True)
+class Keypress:
+    """A key pressed between casts on a timer: a lure macro, +Fishing food, any buff."""
+
+    key: str
+    every_minutes: float = 10.0
+    cast_s: float = 6.0
+
+
+@dataclass(frozen=True)
 class GameConfig:
     cast_key: str = "1"
     interact_key: str = "f"
     session_minutes: int = 0
     quit_key: str = ""  # an action bar /quit macro, pressed when session_minutes runs out
-    # Keybind for a macro that puts a lure (e.g. a bauble) on the fishing pole. "" = no lure.
-    lure_key: str = ""
-    # How long the lure lasts; it is put on again once this has passed.
-    lure_minutes: float = 10.0
+    keypress: tuple[Keypress, ...] = ()  # pressed in this order, each when its time is up
     window_title: str = ""  # Empty: detect Chinese and English clients.
     pause_hotkey: str = "f8"
     stop_hotkey: str = "f9"
@@ -88,8 +94,8 @@ class RunConfig:
     pause_min_s: float = 0.5
     pause_max_s: float = 2.0
     key_hold_ms: int = 60
-    lure_cast_s: float = 6.0
     tick_interval_s: float = 0.02
+    background: bool = False  # Windows: fish behind other windows, borrowing focus per cast/reel
 
 
 @dataclass(frozen=True)
@@ -119,6 +125,7 @@ _SECTIONS: dict[str, type] = {
     "run": RunConfig,
     "behavior": BehaviorConfig,
 }
+_LIST_FIELDS: dict[tuple[str, str], type] = {("game", "keypress"): Keypress}
 # Older files keep their comments and values; these settings no longer affect the loop.
 _RETIRED_SETTINGS = frozenset(
     {
@@ -130,8 +137,13 @@ _RETIRED_SETTINGS = frozenset(
         "behavior.reaction_min_ms",
         "behavior.reaction_max_ms",
         "behavior.skip_bite_chance",
+        # Replaced by [[game.keypress]]; load_config migrates a non-empty lure_key automatically.
+        "game.lure_key",
+        "game.lure_minutes",
+        "run.lure_cast_s",
     }
 )
+_MIGRATED_LURE_KEYS = (("game", "lure_key"), ("game", "lure_minutes"), ("run", "lure_cast_s"))
 
 
 @contextmanager
@@ -266,16 +278,57 @@ def load_config(path: Path | None = None) -> tuple[Config, list[str]]:
 
     warnings: list[str] = []
     built: dict[str, Any] = {}
-    for section, cls in _SECTIONS.items():
-        table = raw.pop(section, {})
-        if not isinstance(table, dict):
+    for section in _SECTIONS:
+        if not isinstance(raw.get(section, {}), dict):
             raise ConfigError(path, f"[{section}] must be a table")
-        built[section] = _build_section(path, section, cls, table, warnings)
+    _convert_lure(path, raw, warnings)
+    for section, cls in _SECTIONS.items():
+        built[section] = _build_section(path, section, cls, raw.pop(section, {}), warnings)
     for leftover in raw:
         warnings.append(f"unknown section [{leftover}] ignored")
     cfg = Config(**built)
     _validate(path, cfg)
     return cfg, warnings
+
+
+def _convert_lure(path: Path, raw: dict[str, Any], warnings: list[str]) -> None:
+    """Turn an older file's lure_key / lure_minutes / lure_cast_s into the first [[game.keypress]]
+    entry, in place, and report a warning."""
+    game, run = raw.get("game", {}), raw.get("run", {})
+    key = game.get("lure_key", "")
+    if not isinstance(key, str):
+        raise ConfigError(path, f"game.lure_key must be str, got {type(key).__name__}")
+    if not key.strip():
+        return
+    entry: dict[str, Any] = {"key": key}
+    for name, source, field_name in (
+        ("lure_minutes", game, "every_minutes"),
+        ("lure_cast_s", run, "cast_s"),
+    ):
+        if name in source:
+            entry[field_name] = source[name]
+    others = game.get("keypress", [])
+    if not isinstance(others, list):
+        raise ConfigError(path, "game.keypress must be a list of tables")
+    game["keypress"] = [entry, *others]
+    kp = _build_section(path, "game.keypress[1]", Keypress, entry, warnings)
+    warnings.append(
+        f'旧配置 game.lure_key 已自动转换为定时按键（按键 "{kp.key}"，每 {kp.every_minutes:g} '
+        f"分钟，等待 {kp.cast_s:g} 秒）；在设置页保存后将写入新格式"
+    )
+
+
+def _toml_value(value: Any) -> Any:
+    if isinstance(value, tuple):
+        return [_toml_value(item) for item in value]
+    if isinstance(value, list):
+        return [_toml_value(item) for item in value]
+    if isinstance(value, dict):
+        table = tomlkit.inline_table()
+        for k, v in value.items():
+            table[k] = _toml_value(v)
+        return table
+    return value
 
 
 def save_config(cfg: Config, path: Path | None = None) -> None:
@@ -296,7 +349,14 @@ def _save_config(cfg: Config, path: Path) -> None:
         if section not in doc:
             doc[section] = tomlkit.table()
         for key, value in values.items():
-            doc[section][key] = value
+            if (section, key) in _LIST_FIELDS:
+                doc[section][key] = _toml_value(value)
+            else:
+                doc[section][key] = value
+    # Drop migrated single-lure keys so reloading never duplicates keypress[0].
+    for section, key in _MIGRATED_LURE_KEYS:
+        if section in doc and isinstance(doc[section], dict) and key in doc[section]:
+            del doc[section][key]
     _atomic_write(path, tomlkit.dumps(doc))
 
 
@@ -335,6 +395,10 @@ def _build_section(
             if f"{section}.{key}" not in _RETIRED_SETTINGS:
                 warnings.append(f"unknown key {section}.{key} ignored")
             continue
+        if (section, key) in _LIST_FIELDS:
+            item_cls = _LIST_FIELDS[section, key]
+            kwargs[key] = _build_list(path, f"{section}.{key}", item_cls, value, warnings)
+            continue
         expected = _expected_type(known[key].type)
         if expected is float and isinstance(value, int) and not isinstance(value, bool):
             value = float(value)
@@ -346,11 +410,59 @@ def _build_section(
     return cls(**kwargs)
 
 
+def _build_list(
+    path: Path, name: str, cls: type, value: Any, warnings: list[str]
+) -> tuple[Any, ...]:
+    """Build `cls` from each table of a [[name]] list; a field without a default is required."""
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        raise ConfigError(path, f"{name} must be a list of tables")
+    required = [f.name for f in fields(cls) if f.default is f.default_factory is MISSING]
+    built = []
+    for n, item in enumerate(value, 1):
+        where = f"{name}[{n}]"
+        for field_name in required:
+            if field_name not in item:
+                raise ConfigError(path, f"{where}.{field_name} is required")
+        built.append(_build_section(path, where, cls, item, warnings))
+    return tuple(built)
+
+
 def _expected_type(annotation: Any) -> type:
     # Annotations are strings because of `from __future__ import annotations`.
     text = annotation if isinstance(annotation, str) else getattr(annotation, "__name__", "")
     base = text.replace(" | None", "").strip()
     return {"str": str, "int": int, "bool": bool, "float": float}[base]
+
+
+def _check_finite(path: Path, prefix: str, value: Any) -> None:
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ConfigError(path, f"{prefix} 必须为有限数值")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _check_finite(path, f"{prefix}.{key}", item)
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value, 1):
+            _check_finite(path, f"{prefix}[{index}]", item)
+
+
+def keypress_problems(entries: tuple[Keypress, ...]) -> list[tuple[int, str]]:
+    """What is wrong with each timed keypress, as (1-based entry number, "field rule") pairs, so
+    the config file and the Setup tab judge them by the same rules. Empty = all fine."""
+    problems: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for n, kp in enumerate(entries, 1):
+        name = normalize_key(kp.key)
+        if not is_supported_key(kp.key):
+            problems.append((n, "key must be a supported key name"))
+        elif name in seen:
+            problems.append((n, "key is already used by an earlier entry"))
+        seen.add(name)
+        if not (math.isfinite(kp.every_minutes) and kp.every_minutes > 0):
+            problems.append((n, "every_minutes must be positive"))
+        if not (math.isfinite(kp.cast_s) and kp.cast_s >= 0):
+            problems.append((n, "cast_s must be 0 or positive"))
+    return problems
 
 
 def _validate(path: Path, cfg: Config) -> None:
@@ -359,9 +471,7 @@ def _validate(path: Path, cfg: Config) -> None:
             raise ConfigError(path, f"{key} {rule}")
 
     for section, values in asdict(cfg).items():
-        for key, value in values.items():
-            if isinstance(value, float):
-                check(math.isfinite(value), f"{section}.{key}", "必须为有限数值")
+        _check_finite(path, section, values)
     for key in ("cast_key", "interact_key"):
         check(is_supported_key(getattr(cfg.game, key)), f"game.{key}", "必须为支持的非空键位")
     hotkeys = [k.lower() for k in (cfg.game.pause_hotkey, cfg.game.stop_hotkey) if k]
@@ -371,9 +481,14 @@ def _validate(path: Path, cfg: Config) -> None:
         "仅支持 F1–F12 或留空",
     )
     check(len(hotkeys) == len(set(hotkeys)), "game.hotkeys", "暂停与停止快捷键不能相同")
-    action_keys = (cfg.game.cast_key, cfg.game.interact_key, cfg.game.quit_key, cfg.game.lure_key)
+    action_keys = [
+        cfg.game.cast_key,
+        cfg.game.interact_key,
+        cfg.game.quit_key,
+        *(kp.key for kp in cfg.game.keypress),
+    ]
     check(
-        not set(hotkeys).intersection(k.lower() for k in action_keys),
+        not set(hotkeys).intersection(normalize_key(k) for k in action_keys if k),
         "game.hotkeys",
         "不能与游戏操作键冲突",
     )
@@ -381,9 +496,8 @@ def _validate(path: Path, cfg: Config) -> None:
     check(cfg.game.session_minutes >= 0, "game.session_minutes", "must be 0 (forever) or positive")
     q = cfg.game.quit_key
     check(not q or is_supported_key(q), "game.quit_key", "must be empty or a supported key name")
-    lk = cfg.game.lure_key
-    check(not lk or is_supported_key(lk), "game.lure_key", "must be empty or a supported key name")
-    check(cfg.game.lure_minutes > 0, "game.lure_minutes", "must be positive")
+    for n, problem in keypress_problems(cfg.game.keypress):
+        raise ConfigError(path, f"game.keypress[{n}].{problem}")
     v, a = cfg.vision, cfg.audio
     check(0.0 < v.icon_threshold <= 1.0, "vision.icon_threshold", "must be in (0, 1]")
     check(v.match_width >= 320, "vision.match_width", "must be at least 320")
@@ -399,7 +513,6 @@ def _validate(path: Path, cfg: Config) -> None:
     check(r.cast_timeout_s > 0, "run.cast_timeout_s", "must be positive")
     check(r.pause_min_s >= 0, "run.pause_min_s", "must be 0 or positive")
     check(r.pause_min_s <= r.pause_max_s, "run.pause_min_s", "must not exceed run.pause_max_s")
-    check(r.lure_cast_s >= 0, "run.lure_cast_s", "must be 0 or positive")
     check(0.005 <= r.tick_interval_s <= 0.2, "run.tick_interval_s", "必须在 0.005–0.2 秒内")
     check(10 <= r.key_hold_ms <= 500, "run.key_hold_ms", "must be between 10 and 500")
     b = cfg.behavior

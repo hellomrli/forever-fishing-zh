@@ -2,7 +2,7 @@
   "repository": "rsamf/wow-fishing-forever",
   "branch": "main",
   "original_base": "7e37aca73e018077087fe8bf34c05fd012babda4",
-  "reviewed_commit": "b1b88a35c9d2446806e1c8e2bbce3db85844f1c2",
-  "reviewed_at": "2026-12-01",
+  "reviewed_commit": "24246c9f065f223447c6a0bfd53cb3e97b3af5de",
+  "reviewed_at": "2026-12-26",
   "review": "docs/持续优化.md"
 }

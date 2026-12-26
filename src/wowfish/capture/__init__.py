@@ -156,7 +156,7 @@ def refresh_window(window: WindowRef) -> WindowRef | None:
     )
 
 
-def get_capturer(window: WindowRef | None = None) -> Capturer:
+def get_capturer(window: WindowRef | None = None, *, own_pixels: bool = False) -> Capturer:
     if window is not None and window.compositor:
         from wowfish.capture._wayland import GrimCapturer
 
@@ -165,6 +165,11 @@ def get_capturer(window: WindowRef | None = None) -> Capturer:
         from wowfish.capture._x11 import X11WindowCapturer
 
         return X11WindowCapturer()
+    if own_pixels and sys.platform == "win32":
+        from wowfish.capture._own import WindowPixelsCapturer
+        from wowfish.capture._win32 import snapshot_win32
+
+        return WindowPixelsCapturer(lambda w: snapshot_win32(w.handle) if w.handle else None)
     try:
         import mss  # noqa: F401
     except Exception:

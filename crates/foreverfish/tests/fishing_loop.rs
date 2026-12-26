@@ -2,7 +2,7 @@
 use foreverfish::{
     assets,
     audio::{self, Bite, Cancel, Detector, RATE},
-    config::Config,
+    config::{Config, Keypress},
     engine::{Action, Engine, Observation, State},
     vision::IconMatch,
 };
@@ -63,7 +63,11 @@ fn waiting() -> Engine {
 #[test]
 fn starting_and_resuming_with_a_gear_does_not_cast_jump_or_apply_a_lure() {
     let mut engine = engine();
-    engine.cfg.game.lure_key = "2".into();
+    engine.cfg.game.keypress = vec![Keypress {
+        key: "2".into(),
+        every_minutes: 10.0,
+        cast_s: 6.0,
+    }];
     engine.cfg.behavior.jump_chance = 1.0;
     assert!(presses(&engine.tick(0.0, seen())).is_empty());
     assert_eq!(engine.state, State::Waiting);
@@ -272,7 +276,11 @@ fn an_explicit_break_still_happens_between_pickup_and_the_next_cast() {
 #[test]
 fn a_due_lure_is_applied_after_pickup_without_waiting_for_the_old_gear() {
     let mut engine = waiting();
-    engine.cfg.game.lure_key = "2".into();
+    engine.cfg.game.keypress = vec![Keypress {
+        key: "2".into(),
+        every_minutes: 10.0,
+        cast_s: 6.0,
+    }];
     engine.tick(
         5.0,
         Observation {
@@ -420,7 +428,11 @@ fn cancelled_input_and_focus_loss_pause_then_recheck_presence() {
 #[test]
 fn interrupted_lure_is_reapplied_and_its_wait_starts_after_delivery() {
     let mut engine = engine();
-    engine.cfg.game.lure_key = "2".into();
+    engine.cfg.game.keypress = vec![Keypress {
+        key: "2".into(),
+        every_minutes: 10.0,
+        cast_s: 6.0,
+    }];
     assert_eq!(presses(&engine.tick(0.0, absent())), ["2"]);
     engine.key_pressed(1.0);
     engine.tick(6.1, absent());
@@ -642,4 +654,93 @@ fn disappearing_gear_still_allows_real_sounds_with_twenty_millisecond_packets() 
         assert_eq!(engine.stats.bites, 1);
         assert_eq!(engine.stats.catches, 1);
     }
+}
+
+#[test]
+fn multiple_timed_keypresses_follow_independent_clocks_and_skip_toggle() {
+    let mut engine = engine();
+    engine.cfg.game.keypress = vec![
+        Keypress {
+            key: "3".into(),
+            every_minutes: 1.0,
+            cast_s: 6.0,
+        },
+        Keypress {
+            key: "4".into(),
+            every_minutes: 2.0,
+            cast_s: 2.0,
+        },
+    ];
+    engine.skip_keypresses = true;
+    assert_eq!(presses(&engine.tick(0.0, absent())), ["1"]);
+    engine.tick(1.5, seen());
+    engine.tick(
+        5.0,
+        Observation {
+            bite: Some(bite()),
+            ..seen()
+        },
+    );
+    engine.skip_keypresses = false;
+    assert_eq!(presses(&engine.tick(5.5, seen())), ["3"]);
+    assert_eq!(engine.state, State::Lure);
+    engine.tick(11.6, Observation::default());
+    assert_eq!(engine.state, State::Idle);
+    assert_eq!(presses(&engine.tick(11.7, absent())), ["4"]);
+    assert_eq!(engine.state, State::Lure);
+    engine.tick(13.8, Observation::default());
+    assert_eq!(presses(&engine.tick(13.9, absent())), ["1"]);
+    assert_eq!(engine.state, State::Casting);
+}
+
+#[test]
+fn background_mode_keeps_fishing_unfocused_returns_focus_and_pauses_on_minimize() {
+    let mut engine = engine();
+    engine.cfg.run.background = true;
+    let cast_actions = engine.tick(
+        0.0,
+        Observation {
+            focused: false,
+            ..absent()
+        },
+    );
+    assert_eq!(presses(&cast_actions), ["1"]);
+    assert!(cast_actions.contains(&Action::ReturnFocus));
+    assert_eq!(engine.state, State::Casting);
+    engine.tick(
+        1.5,
+        Observation {
+            focused: false,
+            ..seen()
+        },
+    );
+    assert_eq!(engine.state, State::Waiting);
+    let pause_actions = engine.tick(
+        2.0,
+        Observation {
+            focused: false,
+            minimized: true,
+            ..seen()
+        },
+    );
+    assert!(presses(&pause_actions).is_empty());
+    assert!(pause_actions.contains(&Action::ReturnFocus));
+    assert_eq!(engine.state, State::Paused);
+}
+
+#[test]
+fn icon_timeout_includes_rejection_and_slow_scan_note() {
+    let mut engine = engine();
+    assert_eq!(presses(&engine.tick(0.0, absent())), ["1"]);
+    let actions = engine.tick(
+        4.5,
+        Observation {
+            scan_note: Some("最佳候选（40 像素，得分 0.84）被拒：尺度区分度 0.10 低于 0.25".into()),
+            ..absent()
+        },
+    );
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        Action::Message(m) if m.contains("尺度区分度 0.10 低于 0.25")
+    )));
 }

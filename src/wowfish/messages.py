@@ -16,6 +16,8 @@ CLIP_LABELS = {
 }
 TEXT = {
     "unfocused": "游戏不在前台，请切回选中的客户端",
+    "minimized": "游戏窗口已最小化，恢复后继续",
+    "focus_denied": "后台钓鱼无法将游戏切到前台，请手动切回游戏窗口后继续",
     "user_pause": "已手动暂停；按暂停快捷键或点击“继续”恢复",
     "cast": "已按 {key} 抛竿",
     "seek": "等待浮漂落水后寻找金色齿轮，最多等待 {seconds:g} 秒",
@@ -30,6 +32,8 @@ TEXT = {
     "no_bite": "{seconds:g} 秒内没有识别到咬钩声音，重新抛竿",
     "lure": "已按 {key} 使用鱼饵",
     "lure_wait": "等待 {seconds:g} 秒后抛竿，每 {minutes:g} 分钟补饵",
+    "renew": "已按 {key} 补充鱼饵 / 食物",
+    "renew_wait": "等待 {seconds:g} 秒后抛竿，每 {minutes:g} 分钟续期",
     "recast": "将在 {seconds:.1f} 秒后重新抛竿",
     "rest": "休息 {minutes:.1f} 分钟后继续",
     "time_up": "会话时间已到",
@@ -69,6 +73,7 @@ def error_text(text: str) -> str:
         "must be between 10 and 500": "必须在 10–500 之间",
         "must be empty or a supported key name": "必须为支持的键位或留空",
         "must be a supported key name": "必须为支持的键位",
+        "is already used by an earlier entry": "与前面的定时按键重复",
         "Config error in": "配置错误，位置",
         "unknown key": "未知配置字段",
         "unknown section": "未知配置分组",

@@ -83,6 +83,8 @@ pub enum Hotkey {
 #[cfg(not(windows))]
 mod unsupported {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     fn error() -> anyhow::Error {
         anyhow::anyhow!(
             "Rust 版游戏捕获与输入当前支持 Windows 10 / 11；此平台可使用界面、图像校准和 WAV 分析"
@@ -97,11 +99,34 @@ mod unsupported {
     pub fn focused(_window: &Window) -> bool {
         false
     }
+    pub fn current_focus() -> Option<usize> {
+        None
+    }
+    pub fn focus_window(_window: &Window, _cancel: &Cancel) -> bool {
+        false
+    }
+    pub fn restore_focus(_token: usize, _window: &Window) {}
     pub fn capture(_window: &Window, _region: Region) -> Result<Frame> {
+        Err(error())
+    }
+    pub fn capture_window(_window: &Window, _region: Region, _own_pixels: bool) -> Result<Frame> {
         Err(error())
     }
     pub fn press(_window: &Window, _key: &str, _hold_ms: u32, _cancel: &Cancel) -> Result<bool> {
         Err(error())
+    }
+    pub fn local_hms() -> String {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            % 86_400;
+        format!(
+            "{:02}:{:02}:{:02}",
+            secs / 3600,
+            (secs / 60) % 60,
+            secs % 60
+        )
     }
     pub fn devices() -> Result<Vec<Device>> {
         Ok(vec![])

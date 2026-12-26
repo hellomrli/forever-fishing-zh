@@ -17,6 +17,7 @@ from wowfish.config import (
     BehaviorConfig,
     Config,
     GameConfig,
+    Keypress,
     RunConfig,
     VisionConfig,
     load_config,
@@ -319,7 +320,9 @@ def test_an_explicit_break_still_happens_between_pickup_and_the_next_cast():
 def test_a_due_lure_is_applied_after_pickup_without_waiting_for_the_old_gear():
     pond = Pond()
     pond.icon()
-    cfg = Config(GameConfig(lure_key="2"), VisionConfig(icon_size_px=29), AudioConfig())
+    cfg = Config(
+        GameConfig(keypress=(Keypress("2"),)), VisionConfig(icon_size_px=29), AudioConfig()
+    )
     engine = fishing(pond, cfg=cfg)
     engine.step()
     pond.t = 5.0

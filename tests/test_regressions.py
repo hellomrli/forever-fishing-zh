@@ -36,6 +36,7 @@ from wowfish.config import (
     Config,
     ConfigError,
     GameConfig,
+    Keypress,
     RunConfig,
     VisionConfig,
     add_missing_settings,
@@ -425,7 +426,7 @@ def test_pause_and_resize_recheck_the_gear_and_never_switch_pid():
 def test_interrupted_lure_is_reapplied_after_resume(interruption):
     io = FakeIO()
     io.score = 0.0
-    cfg = Config(GameConfig(lure_key="3"), VisionConfig(), AudioConfig())
+    cfg = Config(GameConfig(keypress=(Keypress("3"),)), VisionConfig(), AudioConfig())
     e = engine(io, cfg=cfg)
 
     def interrupt(seconds):
@@ -438,7 +439,7 @@ def test_interrupted_lure_is_reapplied_after_resume(interruption):
 
     e._sleep = interrupt
     e.step()
-    assert e._lure_at is None, "An interrupted lure must not be recorded as applied"
+    assert e._renewed_at[0] is None, "An interrupted lure must not be recorded as applied"
     assert io.t < 0.4 and e.state is State.PAUSED
     assert io.pressed == ["3"]
     assert any(isinstance(item, ev.Paused) for item in e.events.queue)
@@ -447,7 +448,7 @@ def test_interrupted_lure_is_reapplied_after_resume(interruption):
     e.resume()
     e._sleep = io.sleep
     e.step()
-    assert io.pressed == ["3", "3"] and e._lure_at is not None
+    assert io.pressed == ["3", "3"] and e._renewed_at[0] is not None
     e.step()
     assert io.pressed == ["3", "3", "1"]
 
